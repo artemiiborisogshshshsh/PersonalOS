@@ -8,7 +8,7 @@ import asyncio
 import logging
 import os
 from dataclasses import asdict, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -58,16 +58,17 @@ from services.telegram_personal_plans import HOMEWORK_ACTION, TelegramPersonalPl
 from services.telegram_voice_transcription import groq_free_api_key
 from services.telegram_plan_preview import TelegramPlanPreview, unresolved_preparations
 from services.source_update_notices import (
-    IDENTITY_NOTICE_TEXT, NOTICE_TEXT, acknowledge_notice, clear_incidents,
+    IDENTITY_NOTICE_TEXT, NOTICE_TEXT, REVIEW_NOTICE_TEXT, acknowledge_notice, clear_incidents,
     pending_notice, queue_success_notice, record_issue,
 )
+from services.telegram_weekly_overview import deliver_weekly_overview, queue_weekly_overview, weekly_overview_due
 import os
 import re
 from tempfile import NamedTemporaryFile
 
 _logger = logging.getLogger(__name__)
 _SAFE_DIAGNOSTIC_EXCEPTION_CLASSES = frozenset({
-    'AttributeError', 'KeyError', 'OSError', 'RuntimeError', 'TimeoutError',
+    'AttributeError', 'CalendarNotConnected', 'KeyError', 'OSError', 'RuntimeError', 'TimeoutError',
     'TypeError', 'ValueError', 'UniversityScheduleFetchError',
 })
 
@@ -236,6 +237,7 @@ class ClosedBetaApplication:
         self.now = now or (lambda: datetime.now(ZoneInfo(self.profile.load().profile.timezone)))
         self.pending = None
         self._last_calendar_list = None
+        self._schedule_delivery_check_after = None
         self.image_pending = None
         self.image_editing = False
         self.menu_setting_pending = None
@@ -511,6 +513,16 @@ class ClosedBetaApplication:
         # The pilot adapter authenticates without creating a calendar.
         self._last_calendar_list = self.adapter.list_visible_calendars()
         return True
+
+    def _calendar_disconnected(self):
+        token_path = getattr(self.adapter, 'token_path', None)
+        if not token_path:
+            return False
+        try:
+            Path(token_path).stat()
+        except FileNotFoundError:
+            return True
+        return False
 
     def handle_text(self, chat_id, text, *, message=None):
         if str(chat_id) != self.chat_id:
@@ -795,6 +807,184 @@ class ClosedBetaApplication:
         lines.extend(unplaced_preparation_lines(getattr(current, 'no_slot_reasons', {}), after, timezone_name))
         return '\n'.join(lines)
 
+    def _refresh_background_schedule(self, timezone_name):
+        operations = list(self.operations.load_all().values())
+        if not self.updates or len(operations) != 1 or operations[0].status != 'confirmed':
+            return
+        old = operations[0]
+        if old.pending_plan_update.get('kind') == 'learning':
+            raise PlanConflict('Сначала нужно завершить сохранение материалов в Google Calendar.')
+        previous_pending, self.pending = self.pending, None
+        review_diagnostic = None
+        try:
+            self.updates.sync_source_cancellations()
+            response = self.preview(background=True)
+            pending = self.pending
+            if pending and pending[2] == 'plan-update':
+                payload = pending[3]
+                if payload.get('tpu_moves') or payload.get('retained_attendance_classes'):
+                    review_diagnostic = digest(payload['rows'])
+                else:
+                    response = self.apply(pending[0], background=True)
+        finally:
+            self.pending = previous_pending
+            # A verified cancellation can finish before a later preview fails.
+            # Save its report even when the rest of the check needs another try.
+            current = self.operations.load(old.id)
+            updated = current.version != old.version
+            state = self.learning._state()
+            if updated:
+                state['sync_pending'] = True
+                clear_incidents(state)
+                queue_success_notice(state, self._source_update_notice(old, current, timezone_name))
+                self.learning._save(state)
+
+        if review_diagnostic is not None:
+            record_issue(state, category='pending_confirmation', diagnostic=review_diagnostic,
+                         notice=REVIEW_NOTICE_TEXT)
+        elif any(phrase in response['text'] for phrase in (
+                'Изменений и повторных записей нет', 'Этот план уже опубликован')):
+            clear_incidents(state)
+        elif not updated or response.get('buttons'):
+            self._record_schedule_conflict(state, response['text'], response.get('buttons'))
+        self.learning._save(state)
+
+    @staticmethod
+    def _record_schedule_conflict(state, diagnostic, buttons=None):
+        identity_issue = 'идентичност' in diagnostic.lower()
+        record_issue(
+            state,
+            category='identity_conflict' if identity_issue else (
+                'pending_confirmation' if buttons else 'plan_conflict'),
+            diagnostic=diagnostic,
+            notice=IDENTITY_NOTICE_TEXT if identity_issue else NOTICE_TEXT,
+        )
+
+    def _run_background_schedule(self, settings, now):
+        schedule = RuntimeSchedule(self.directory / 'runtime_schedule.json', settings.maintenance_hours)
+        state = self.learning._state()
+        previous_attempt = state.get('source_attempt_at')
+        slot = schedule.latest_due(now, previously_attempted=bool(previous_attempt))
+        if slot is None:
+            return
+        now_utc = now.astimezone(timezone.utc)
+        retry_minutes = state.get('source_retry_minutes', 0)
+        if previous_attempt:
+            previous_utc = datetime.fromisoformat(previous_attempt).astimezone(timezone.utc)
+            if timedelta(0) <= now_utc - previous_utc < timedelta(minutes=max(5, retry_minutes)):
+                return
+        # Persist the attempt before provider work. An unfinished slot remains
+        # due after restart and can be retried after the configured hour ends.
+        state['source_attempt_at'] = now_utc.isoformat()
+        state['source_retry_minutes'] = min(60, max(5, 2 * retry_minutes))
+        self.learning._save(state)
+        try:
+            self._refresh_background_schedule(settings.profile.timezone)
+        except PlanConflict as error:
+            state = self.learning._state()
+            self._record_schedule_conflict(state, str(error))
+            self.learning._save(state)
+        except Exception as error:
+            state = self.learning._state()
+            # Provider messages can contain URLs, credentials or account data.
+            record_issue(state, category='provider_unavailable',
+                         diagnostic=_safe_diagnostic_exception_class(error))
+            self.learning._save(state)
+            return
+        schedule.mark_completed(slot.hour, slot)
+        state = self.learning._state()
+        state.pop('source_retry_minutes', None)
+        self.learning._save(state)
+
+    def _personal_calendar_busy_until(self, now):
+        if self._calendar_disconnected():
+            return None
+        if not self._connected():
+            raise CalendarNotConnected()
+
+        # Use exact provider IDs when available. The legacy projection can
+        # also establish ownership when no published-plan record exists.
+        projections = self.classes.projection_state.rows
+        class_uids = set(projections)
+        class_ids = {(row.get('calendar_id'), row['event_id'])
+                     for row in projections.values() if row.get('event_id')}
+        for operation in self.operations.load_all().values():
+            plan = operation.published_plan
+            for uid, row in plan.get('rows', {}).items():
+                if row['kind'] != 'class':
+                    continue
+                class_uids.add(uid)
+                if row.get('event_id'):
+                    class_ids.add((plan.get('calendar_id'), row['event_id']))
+
+        for calendar in self._last_calendar_list:
+            calendar_id = calendar.get('id')
+            if not calendar_id:
+                continue
+            events = self.adapter.list_events_in_calendar(calendar_id, now, now + timedelta(seconds=1))
+            for event in events:
+                if (event.get('status') == 'cancelled' or event.get('transparency') == 'transparent'
+                        or event.get('showAs') == 'free'):
+                    continue
+                uid = event.get('iCalUID')
+                if ((calendar_id, event.get('id')) in class_ids
+                        or (uid in class_uids and self.classes._owned(event, uid))):
+                    continue
+                interval = CalendarAvailabilityService._interval(event)
+                if interval is None and (event.get('transparency') == 'opaque' or event.get('showAs') == 'busy'):
+                    start = event.get('start', {}).get('date')
+                    end = event.get('end', {}).get('date')
+                    if start and end:
+                        calendar_zone = ZoneInfo(calendar['timeZone']) if calendar.get('timeZone') else now.tzinfo
+                        interval = tuple(datetime.fromisoformat(value).replace(tzinfo=calendar_zone)
+                                         for value in (start, end))
+                if interval and interval[0] <= now < interval[1]:
+                    return interval[1]
+        return None
+
+    def _deliver_schedule_messages(self, settings, now, send_message):
+        state = self.learning._state()
+        notice = pending_notice(state)
+        try:
+            if queue_weekly_overview(state, now):
+                self.learning._save(state)
+            overview_due = weekly_overview_due(state, now)
+        except Exception:
+            _logger.warning('Weekly overview due check deferred')
+            overview_due = False
+        if not notice and not overview_due:
+            return
+        if any(block.start <= now < block.end
+               for block in settings.sleep_commitments(now, now + timedelta(seconds=1))):
+            return
+        now_utc = now.astimezone(timezone.utc)
+        if self._schedule_delivery_check_after and now_utc < self._schedule_delivery_check_after:
+            return
+        recheck = now_utc + timedelta(minutes=1)
+        try:
+            busy_until = self._personal_calendar_busy_until(now)
+        except Exception:
+            self._schedule_delivery_check_after = recheck
+            _logger.warning('Schedule notifications deferred after Calendar availability check failed')
+            return
+        if busy_until is not None:
+            self._schedule_delivery_check_after = min(busy_until.astimezone(timezone.utc), recheck)
+            return
+        self._schedule_delivery_check_after = None
+        if notice:
+            try:
+                receipt = send_message(self.chat_id, notice['text'], [])
+                if isinstance(receipt, dict) and type(receipt.get('message_id')) is int:
+                    acknowledge_notice(state, notice['fingerprint'])
+                    self.learning._save(state)
+            except Exception:
+                _logger.warning('Schedule notice delivery deferred')
+        if overview_due:
+            try:
+                deliver_weekly_overview(self, now, send_message)
+            except Exception:
+                _logger.warning('Weekly overview delivery deferred')
+
     def background_tick(self, send_message, send_photo, send_document=None):
         """Called under the user's operation lock on every polling interval."""
         if not self.access.background_allowed(send_message):
@@ -811,7 +1001,7 @@ class ClosedBetaApplication:
             return []
         self.learning.refresh()
         settings = self.profile.load()
-        now = self.now().astimezone(ZoneInfo(settings.profile.timezone))
+        zone = ZoneInfo(settings.profile.timezone)
         state = self.learning._state()
         if (state.get('sync_pending') or self.learning.store.has_pending_calendar_sync()
                 or self.learning.store.pending_feedback_remainders()):
@@ -819,68 +1009,7 @@ class ClosedBetaApplication:
                 self.sync_learning()
             except Exception:
                 pass
-        schedule = RuntimeSchedule(self.directory / 'runtime_schedule.json', settings.maintenance_hours)
-        due = schedule.due_hours(now)
-        state = self.learning._state()
-        previous_attempt = state.get('source_attempt_at')
-        throttled = previous_attempt and now - datetime.fromisoformat(previous_attempt) < timedelta(minutes=5)
-        if due and not throttled:
-            state['source_attempt_at'] = now.isoformat()
-            self.learning._save(state)
-            try:
-                operations = list(self.operations.load_all().values())
-                if self.updates and len(operations) == 1 and operations[0].status == 'confirmed':
-                    old = operations[0]
-                    if old.pending_plan_update.get('kind') == 'learning':
-                        raise PlanConflict('Сначала нужно завершить сохранение материалов в Google Calendar.')
-                    self.updates.sync_source_cancellations()
-                    previous_pending = self.pending
-                    response = self.preview()
-                    pending = self.pending
-                    if pending and pending[2] == 'plan-update':
-                        if pending[3].get('tpu_moves') or pending[3].get('retained_attendance_classes'):
-                            self.pending = previous_pending
-                        else:
-                            response = self.apply(pending[0])
-                    current = self.operations.load(old.id)
-                    updated = current.version != old.version and not current.pending_plan_update
-                    self.learning.refresh()
-                    state = self.learning._state()
-                    if updated:
-                        state['sync_pending'] = True
-                        clear_incidents(state)
-                        queue_success_notice(
-                            state, self._source_update_notice(old, current, settings.profile.timezone))
-                    elif any(phrase in response['text'] for phrase in (
-                            'Изменений и повторных записей нет', 'Этот план уже опубликован')):
-                        clear_incidents(state)
-                    else:
-                        diagnostic = response['text']
-                        identity_issue = 'идентичност' in diagnostic.lower()
-                        record_issue(
-                            state,
-                            category='identity_conflict' if identity_issue else (
-                                'pending_confirmation' if response.get('buttons') else 'plan_conflict'),
-                            diagnostic=diagnostic,
-                            notice=IDENTITY_NOTICE_TEXT if identity_issue else NOTICE_TEXT,
-                        )
-                    self.learning._save(state)
-                for hour in due:
-                    schedule.mark_completed(hour, now)
-            except Exception as error:
-                state = self.learning._state()
-                if isinstance(error, PlanConflict):
-                    diagnostic = str(error)
-                    identity_issue = 'идентичност' in diagnostic.lower()
-                    category = 'identity_conflict' if identity_issue else 'plan_conflict'
-                    notice = IDENTITY_NOTICE_TEXT if identity_issue else NOTICE_TEXT
-                else:
-                    # Provider exception text can contain URLs, tokens, or account
-                    # details. Persist only an allowlisted exception class.
-                    diagnostic = _safe_diagnostic_exception_class(error)
-                    category, notice = 'provider_unavailable', NOTICE_TEXT
-                record_issue(state, category=category, diagnostic=diagnostic, notice=notice)
-                self.learning._save(state)
+        self._run_background_schedule(settings, self.now().astimezone(zone))
         state = self.learning._state()
         if (state.get('sync_pending') or self.learning.store.has_pending_calendar_sync()
                 or self.learning.store.pending_feedback_remainders()):
@@ -888,16 +1017,7 @@ class ClosedBetaApplication:
                 self.sync_learning()
             except Exception:
                 pass
-        state = self.learning._state()
-        notice = pending_notice(state)
-        if notice:
-            try:
-                send_message(self.chat_id, notice['text'], [])
-            except Exception:
-                pass
-            else:
-                acknowledge_notice(state, notice['fingerprint'])
-                self.learning._save(state)
+        self._deliver_schedule_messages(settings, self.now().astimezone(zone), send_message)
         return self.learning.deliver_due(send_message, send_photo, send_document)
 
     def _image_status(self):
@@ -1469,14 +1589,18 @@ class ClosedBetaApplication:
                             allow_replacement_review=allow_replacement_review,
                             check_calendar=False)
 
-    def preview(self):
+    def preview(self, *, background=False):
         denied = self.access.guard()
         if denied:
             return denied
-        cache_token = reuse_tpu_preview.set(True)
+        # The scheduled check has already read the source directly for
+        # cancellations. Don't replace that observation with a cached preview.
+        cache_token = reuse_tpu_preview.set(not background)
         try:
-            response = self._preview_permitted()
+            response = self._preview_permitted(background=True) if background else self._preview_permitted()
         except UniversityScheduleFetchError:
+            if background:
+                raise
             self.pending = None
             _logger.warning('TPU preview unavailable; showing saved schedule')
             return self.reply('Не удалось загрузить расписание ТПУ. Сохранённые данные могут быть устаревшими. '
@@ -1492,7 +1616,7 @@ class ClosedBetaApplication:
         self.access.previewed()
         return response
 
-    def _preview_permitted(self):
+    def _preview_permitted(self, *, background=False):
         if self.onboarding.store.load().step != OnboardingStep.COMPLETE:
             return self.reply('Сначала заверши /start: Google Calendar, стиль общения, сон и дорогу.')
         operations = list(self.operations.load_all().values())
@@ -1501,6 +1625,8 @@ class ClosedBetaApplication:
         try:
             settings, now, events, signature, busy = self._inputs()
         except CalendarNotConnected:
+            if background and not self._calendar_disconnected():
+                raise
             return self.reply('Сначала подключи Google Calendar: открой /connect_google и подтверди доступ.')
         existing = list(self.operations.load_all().values())
         if len(existing) > 1:
@@ -1516,6 +1642,9 @@ class ClosedBetaApplication:
                             } and now <= event.start_time < settings.profile.planning_horizon_end(now)
                         ], signature, now)
                 except PlanConflict as error:
+                    if background and error.__cause__ is not None:
+                        # Recovery wraps failure of the read-only calendar probe.
+                        raise error.__cause__
                     return self.reply(str(error))
                 if recovery is not None:
                     token = uuid4().hex
@@ -1619,18 +1748,18 @@ class ClosedBetaApplication:
         if profile.planning_horizon_end(current) != horizon:
             raise PlanConflict('Горизонт изменился во время записи. Журнал сохранён; нужен новый разбор.')
 
-    def apply(self, token):
+    def apply(self, token, *, background=False):
         denied = self.access.guard()
         if denied:
             return denied
         if self.access._state().get('resume_required') and token != self.access.fresh_token:
             self.pending = None
             return self.reply('После перерыва нужен новый /weekly_preview и подтверждение.')
-        response = self._apply_permitted(token)
+        response = self._apply_permitted(token, background=True) if background else self._apply_permitted(token)
         self.access.applied(token, response)
         return response
 
-    def _apply_permitted(self, token):
+    def _apply_permitted(self, token, *, background=False):
         pending = self.pending
         self.pending = None  # one attempt; failures require a fresh read/preview
         if not pending or token != pending[0] or self.now() >= pending[1]:
@@ -1664,7 +1793,7 @@ class ClosedBetaApplication:
         if pending[2] == 'calendar-resolution':
             return self.updates.accept_calendar(pending)
         if pending[2] == 'plan-update':
-            return self.updates.apply(pending)
+            return self.updates.apply(pending, raise_on_error=True) if background else self.updates.apply(pending)
         if pending[2] == 'class-calendar-recovery':
             try:
                 return apply_recovery(self, pending)

@@ -1076,7 +1076,7 @@ class PublishedPlanUpdates:
                 return response
             return self.app.reply(str(error))
 
-    def apply(self, pending):
+    def apply(self, pending, *, raise_on_error=False):
         self._require_access(pending)
         _, _, _, payload, operation_id = pending
         writing = False
@@ -1207,6 +1207,8 @@ class PublishedPlanUpdates:
             self.app.operations.save(candidate)
             return self.app.reply(f'План v{candidate.version} обновлён и проверен. Повторный preview не выполняет запись.')
         except Exception as error:
+            if raise_on_error:
+                raise
             detail = str(error) if isinstance(error, PlanConflict) else (provider_hint(error) or 'Проверка провайдера не завершена.')
             return self.app.reply(('Обновление не завершено; часть изменений могла сохраниться. ' if writing else
                                    'Запись не начиналась. ') + detail + ' Открой /weekly_preview; не очищай журналы.')
@@ -1531,7 +1533,7 @@ class PublishedPlanUpdates:
         except PlanConflict as error:
             return self.app.reply(str(error))
 
-    def apply_deletion(self, pending):
+    def apply_deletion(self, pending, *, raise_on_error=False):
         self._require_access(pending)
         from services.calendar.projection_state import delete_owned_verified
         _, _, _, payload, operation_id = pending
@@ -1640,6 +1642,8 @@ class PublishedPlanUpdates:
             return self.app.reply(f'Удаление проверено. План v{operation.version}: удалено событий — {len(payload["rows"])}. '
                                   'Остальные сохранены. /weekly_preview предложит отдельный пересчёт без записи.')
         except Exception as error:
+            if raise_on_error:
+                raise
             detail = str(error) if isinstance(error, PlanConflict) else 'Проверка провайдера не завершена.'
             return self.app.reply(('Удаление не завершено; часть событий могла быть удалена. ' if writing else
                                    'Запись не начиналась. ') + detail + ' Открой /review_missing; не очищай журналы.')
@@ -1670,7 +1674,7 @@ class PublishedPlanUpdates:
             'base_hash': digest(operation.published_plan), 'signature': signature,
             'classes': sorted(classes), 'rows': rows, 'attempted': [], 'deleted': [],
         }
-        result = self.apply_deletion((None, None, 'plan-delete', payload, operation.id))
+        result = self.apply_deletion((None, None, 'plan-delete', payload, operation.id), raise_on_error=True)
         if not result['text'].startswith('Удаление проверено.'):
             raise PlanConflict(result['text'])
         return f"Источник подтвердил отмену: удалены будущие занятия и подготовки — {len(rows)}."

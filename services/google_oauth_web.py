@@ -336,10 +336,15 @@ class GoogleOAuthWeb:
                     self._respond(200, page.read_text(encoding='utf-8'), content_type)
                     return
                 if parsed.path == '/healthz':
+                    role_status = ('OAuth flow: pkce-v1. Runtime role: active.' if bot is not None
+                                   else 'Runtime role: standby.')
                     self._respond(200, f'MyAiCalendar is running. Image schedule limit: {MAX_EVENTS} events. '
-                                       'Image request format: fixed-vision-v3. OAuth flow: pkce-v1. '
+                                       f'Image request format: fixed-vision-v3. {role_status} '
                                        f'Release fingerprint: {release_fingerprint}. '
                                        f'Runtime fingerprint: {runtime_fingerprint}.')
+                    return
+                if bot is None:
+                    self._respond(404, 'Not found.')
                     return
                 if parsed.path == '/google/oauth/complete':
                     self._respond(200, 'Готово. Вернись в Telegram к боту.')

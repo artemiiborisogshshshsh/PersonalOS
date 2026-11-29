@@ -502,7 +502,7 @@ def test_source_notice_survives_delivery_failure_and_restart(tmp_path):
 
 def test_source_conflict_is_visible_once_until_problem_changes(tmp_path, monkeypatch):
     app, calendar, content, factory = setup(tmp_path)
-    monkeypatch.setattr(app, 'preview', lambda: {'text': 'Ручное изменение сохранено. Открой /review_calendar.', 'buttons': []})
+    monkeypatch.setattr(app, 'preview', lambda **_: {'text': 'Ручное изменение сохранено. Открой /review_calendar.', 'buttons': []})
     app.now = lambda: NOW.replace(hour=12)
     send = Mock(return_value={'message_id': 103})
     app.background_tick(send, Mock())

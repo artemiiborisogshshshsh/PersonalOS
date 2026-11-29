@@ -18,11 +18,20 @@ GITHUB_REPOSITORY = 'artemiiborisogshshshsh/PersonalOS'
 GITHUB_API = 'https://api.github.com'
 GITHUB_CREATOR = 'github-actions[bot]'
 DEPLOYMENT_ENVIRONMENT = 'amvera-production'
-HEALTH_URL = 'https://personalwaw-borisov1artemii1.waw0.amvera.tech/healthz'
+HEALTH_URL = 'https://personalma-borisov1artemii1.msk1.amvera.tech/healthz'
 MIN_POLL_INTERVAL_SECONDS = 300
 _SHA = re.compile(r'^[0-9a-f]{40}$')
 _FINGERPRINT = re.compile(r'^[0-9a-f]{64}$')
 _RELEASE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+_HEALTH_ROLE = re.compile(r'(?<!\S)Runtime role:[ \t]*(\S*)')
+_HEALTH_RELEASE = re.compile(r'(?<!\S)Release fingerprint:[ \t]*(\S*)')
+
+
+def matches_active_release_health(response, fingerprint: str) -> bool:
+    """Require an unambiguous active role and the exact release artifact."""
+    return (response.status_code == 200
+            and _HEALTH_ROLE.findall(response.text) == ['active.']
+            and _HEALTH_RELEASE.findall(response.text) == [f'{fingerprint}.'])
 
 
 def valid_released_manifest(manifest: dict) -> bool:
@@ -179,6 +188,7 @@ class GitHubReleaseConfirmation:
                     or payload.get('source_branch') != 'main'
                     or payload.get('release_id') != manifest['id']
                     or payload.get('artifact_fingerprint') != artifact_fingerprint
+                    or payload.get('health_url') != HEALTH_URL
                     or payload.get('manifest_sha256') != manifest_digest):
                 continue
             statuses = self._get_json(

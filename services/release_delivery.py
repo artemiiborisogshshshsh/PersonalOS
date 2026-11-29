@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 import requests
 
 from services.release_announcements import CHANNEL, announce_release
-from services.release_confirmation import GitHubReleaseConfirmation, HEALTH_URL, valid_released_manifest
+from services.release_confirmation import (
+    GitHubReleaseConfirmation, HEALTH_URL, matches_active_release_health, valid_released_manifest,
+)
 
 
 _ANNOUNCEMENT_CONFIG_ENV = ('PERSONAL_OS_RELEASE_MANIFEST', 'PERSONAL_OS_RELEASE_RECEIPT',
@@ -202,7 +204,7 @@ class ReleaseAnnouncementDelivery:
                 else:
                     try:
                         health = self.get(health_url, timeout=(3, 5), allow_redirects=False)
-                        if health.status_code != 200 or 'Release fingerprint: ' + fingerprint + '.' not in health.text:
+                        if not matches_active_release_health(health, fingerprint):
                             result = {'status': 'blocked'}
                         elif mode == 'manual_with_image':
                             result = {'status': 'manual'}
@@ -254,7 +256,7 @@ class ReleaseAnnouncementDelivery:
             return {'status': 'pending'}
         try:
             health = self.get(health_url, timeout=(3, 5), allow_redirects=False)
-            if health.status_code != 200 or 'Release fingerprint: ' + fingerprint + '.' not in health.text:
+            if not matches_active_release_health(health, fingerprint):
                 return {'status': 'pending'}
             if mode == 'manual_with_image':
                 self.stopped = True

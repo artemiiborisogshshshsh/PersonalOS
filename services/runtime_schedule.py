@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterable, List
@@ -41,6 +41,21 @@ class RuntimeSchedule:
         if now.hour not in self.hours:
             return []
         return [] if self.state.completed_runs.get(str(now.hour)) == date_key else [now.hour]
+
+    def latest_due(self, now: datetime, *, previously_attempted: bool = False) -> datetime | None:
+        """Coalesce missed source checks into the latest configured run."""
+        if not self.hours:
+            return None
+        if not (previously_attempted or self.state.completed_runs or now.hour in self.hours):
+            return None
+        hours_so_far = [hour for hour in self.hours if hour <= now.hour]
+        if hours_so_far:
+            slot = now.replace(hour=hours_so_far[-1], minute=0, second=0, microsecond=0)
+        else:
+            slot = (now - timedelta(days=1)).replace(hour=self.hours[-1], minute=0, second=0, microsecond=0)
+        if self.state.completed_runs.get(str(slot.hour), '') >= slot.date().isoformat():
+            return None
+        return slot
 
     def mark_completed(self, hour: int, now: datetime) -> None:
         self.state.completed_runs[str(hour)] = now.date().isoformat()

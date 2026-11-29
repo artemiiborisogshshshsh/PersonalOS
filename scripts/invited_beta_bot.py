@@ -11,9 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.closed_beta_bot import instance_lock
 from services.google_oauth_web import GoogleOAuthWeb, serve_oauth_callback
-from services.invited_beta_runtime import Invitations, InvitedBot
 from services.user_registry import UserRegistryStore
 
 
@@ -38,7 +36,7 @@ def configuration(environ):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('run', 'invite', 'revoke', 'check'))
+    parser.add_argument('action', choices=('run', 'invite', 'revoke', 'check', 'serve'))
     parser.add_argument('chat_id', nargs='?')
     parser.add_argument('--invite-only', action='store_true',
                         help='Restrict new registrations to manually invited accounts')
@@ -46,7 +44,17 @@ def main():
     os.umask(0o077)
     stage = 'configuration'
     try:
+        if args.action == 'serve':
+            stage = 'http_startup'
+            port = int(os.environ.get('PERSONAL_OS_HTTP_PORT', '80'))
+            oauth = GoogleOAuthWeb(os.devnull, os.devnull, None)
+            with oauth.make_server(None, port=port) as server:
+                print('BETA STARTING: public HTTP standby.', flush=True)
+                server.serve_forever()
+            return 0
+
         root, google = configuration(os.environ)
+        from services.invited_beta_runtime import Invitations, InvitedBot
         if args.action in {'invite', 'revoke'}:
             invitations = Invitations(root)
             if args.action == 'revoke':
@@ -65,6 +73,7 @@ def main():
         logging.getLogger('services.tpu_schedule_source').setLevel(logging.INFO)
         logging.getLogger('services.preview_timing').setLevel(logging.INFO)
         from adapters.google_calendar_adapter import GoogleCalendarAdapter
+        from scripts.closed_beta_bot import instance_lock
         def adapter(chat):
             token = google / (UserRegistryStore._user_id(chat) + '.json')
             if token.is_symlink() or (token.exists() and (not token.is_file() or token.stat().st_mode & 0o077)):

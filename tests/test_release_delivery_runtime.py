@@ -74,6 +74,7 @@ def test_health_keeps_runtime_fingerprint_last_and_includes_release_fingerprint(
     try:
         response = requests.get(f'http://127.0.0.1:{server.server_port}/healthz', timeout=3)
         assert response.status_code == 200
+        assert 'OAuth flow: pkce-v1. Runtime role: active.' in response.text
         expected = runtime_code_fingerprint(Path(__file__).resolve().parents[1])
         assert response.text.endswith(f'Runtime fingerprint: {expected}.')
         assert re.search(r'Release fingerprint: [0-9a-f]{64}\. Runtime fingerprint: [0-9a-f]{16}\.$', response.text)

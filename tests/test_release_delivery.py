@@ -4,6 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from services.release_delivery import ReleaseAnnouncementDelivery, release_artifact_fingerprint
 from services.release_confirmation import HEALTH_URL
 
@@ -51,7 +53,7 @@ def test_explicit_main_bot_opt_in_uses_main_token(tmp_path):
     env['PERSONAL_OS_ANNOUNCEMENT_USE_MAIN_BOT'] = '1'
     env['TELEGRAM_BOT_TOKEN'] = 'main-test-token'
     posts = []
-    get = lambda *a, **k: response(200, text=f'Release fingerprint: {fingerprint}.')
+    get = lambda *a, **k: response(200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.')
     def post(url, **kwargs):
         posts.append((url, kwargs))
         return response(200, {'ok': True, 'result': {'message_id': 7, 'chat': {'id': -1001}}})
@@ -118,13 +120,29 @@ def test_successful_integrated_core_path_sends_once_and_restart_dedups(tmp_path)
     root, fingerprint, _, _, env = setup(tmp_path)
     posts = []
     def get(*args, **kwargs):
-        return response(200, text=f'Release fingerprint: {fingerprint}.')
+        return response(200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.')
     def post(url, **kwargs):
         posts.append((url, kwargs))
         return response(200, {'ok': True, 'result': {'message_id': 42, 'chat': {'id': -1001}}})
     delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get, post=post)
     assert delivery.check_once() == {'status': 'sent', 'message_id': 42}
     assert len(posts) == 1
+
+
+@pytest.mark.parametrize('role_markers', [
+    '', 'Runtime role: standby. ', 'Runtime role: active. Runtime role: standby. ',
+])
+def test_receipt_mode_requires_unambiguous_active_health(tmp_path, role_markers):
+    root, fingerprint, _, _, env = setup(tmp_path)
+    get = Mock(return_value=response(200, text=f'{role_markers}Release fingerprint: {fingerprint}.'))
+    post, announce = Mock(), Mock()
+    delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get, post=post, announce=announce)
+
+    assert delivery.check_once() == {'status': 'blocked'}
+    get.assert_called_once_with(env['PERSONAL_OS_ANNOUNCEMENT_HEALTH_URL'],
+                                timeout=(3, 5), allow_redirects=False)
+    post.assert_not_called()
+    announce.assert_not_called()
 
 
 def test_previous_release_receipt_stays_pending_until_atomically_replaced(tmp_path):
@@ -134,7 +152,7 @@ def test_previous_release_receipt_stays_pending_until_atomically_replaced(tmp_pa
         'artifact_fingerprint': fingerprint,
     }))
     posts = []
-    get = lambda *a, **k: response(200, text=f'Release fingerprint: {fingerprint}.')
+    get = lambda *a, **k: response(200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.')
     delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get,
         post=lambda *a, **k: posts.append(a))
     assert delivery.check_once() == {'status': 'pending'}
@@ -167,11 +185,11 @@ def test_redirect_and_ambiguous_post_are_fail_closed(tmp_path):
     root, fingerprint, _, _, env = setup(tmp_path)
     posts = []
     delivery = ReleaseAnnouncementDelivery(root=root, environ=env,
-        get=lambda *a, **k: response(302, text=f'Release fingerprint: {fingerprint}.'),
+        get=lambda *a, **k: response(302, text=f'Runtime role: active. Release fingerprint: {fingerprint}.'),
         post=lambda *a, **k: posts.append(a))
     assert delivery.check_once() == {'status': 'blocked'} and posts == []
     def get(*a, **k):
-        return response(200, text=f'Release fingerprint: {fingerprint}.')
+        return response(200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.')
     delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get,
         post=lambda *a, **k: response(200, {'ok': True, 'result': {'message_id': 42}}))
     assert delivery.check_once() == {'status': 'uncertain'}
@@ -192,7 +210,7 @@ def test_manual_with_image_receipt_mode_validates_health_but_never_posts_or_rese
     manifest = json.loads(manifest_path.read_text())
     manifest['announcement_mode'] = 'manual_with_image'
     manifest_path.write_text(json.dumps(manifest))
-    get = Mock(return_value=response(200, text=f'Release fingerprint: {fingerprint}.'))
+    get = Mock(return_value=response(200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.'))
     post, announce = Mock(), Mock()
     state_dir = Path(env['PERSONAL_OS_ANNOUNCEMENT_DIR'])
     delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get, post=post, announce=announce)
@@ -231,7 +249,7 @@ def test_manual_with_image_github_mode_still_confirms_release_and_health(tmp_pat
     fingerprint = 'f' * 64
     monkeypatch.setattr('services.release_delivery.release_artifact_fingerprint', lambda _root: fingerprint)
     confirmation = SimpleNamespace(confirm=Mock(return_value={'status': 'confirmed', 'revision': 'b' * 40}))
-    get = Mock(return_value=response(200, text=f'Release fingerprint: {fingerprint}.'))
+    get = Mock(return_value=response(200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.'))
     post, announce = Mock(), Mock()
     state_dir = Path(env['PERSONAL_OS_ANNOUNCEMENT_DIR'])
     delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get, post=post,
@@ -256,6 +274,40 @@ def test_manual_github_mode_waits_for_confirmation_and_health(tmp_path, monkeypa
                                            announce=announce, confirmation=confirmation)
     assert delivery.check_once() == {'status': 'pending'}
     confirmation.confirm.assert_called_once()
+    get.assert_not_called()
+    post.assert_not_called()
+    announce.assert_not_called()
+
+
+@pytest.mark.parametrize('role_markers', [
+    '', 'Runtime role: standby. ', 'Runtime role: active. Runtime role: standby. ',
+])
+def test_github_mode_requires_unambiguous_active_health(tmp_path, monkeypatch, role_markers):
+    root, manifest, env = github_setup(tmp_path, mode='automatic')
+    fingerprint = 'c' * 64
+    monkeypatch.setattr('services.release_delivery.release_artifact_fingerprint', lambda _root: fingerprint)
+    confirmation = SimpleNamespace(confirm=Mock(return_value={'status': 'confirmed', 'revision': manifest['revision']}))
+    get = Mock(return_value=response(200, text=f'{role_markers}Release fingerprint: {fingerprint}.'))
+    post, announce = Mock(), Mock()
+    delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get, post=post,
+                                           announce=announce, confirmation=confirmation)
+
+    assert delivery.check_once() == {'status': 'pending'}
+    assert not delivery.stopped
+    get.assert_called_once_with(HEALTH_URL, timeout=(3, 5), allow_redirects=False)
+    post.assert_not_called()
+    announce.assert_not_called()
+
+
+def test_github_mode_rejects_warsaw_health_configuration(tmp_path):
+    root, _manifest, env = github_setup(tmp_path, mode='automatic')
+    env['PERSONAL_OS_ANNOUNCEMENT_HEALTH_URL'] = 'https://personalwaw-borisov1artemii1.waw0.amvera.tech/healthz'
+    confirmation, get, post, announce = Mock(), Mock(), Mock(), Mock()
+    delivery = ReleaseAnnouncementDelivery(root=root, environ=env, get=get, post=post,
+                                           announce=announce, confirmation=confirmation)
+
+    assert delivery.check_once() == {'status': 'invalid'}
+    confirmation.confirm.assert_not_called()
     get.assert_not_called()
     post.assert_not_called()
     announce.assert_not_called()

@@ -1,6 +1,10 @@
 import base64
+from http.server import ThreadingHTTPServer
+from io import BytesIO
 import json
-from pathlib import Path
+import os
+import re
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -65,9 +69,14 @@ def test_rejects_configuration_writable_by_other_users(tmp_path):
         startup.checkpoint_arguments(path)
 
 
-def test_starts_normal_bot_after_rejected_repair(tmp_path, monkeypatch):
+@pytest.mark.parametrize('role', [None, 'active'])
+def test_starts_normal_bot_after_rejected_repair(tmp_path, monkeypatch, role):
     path = tmp_path / 'operator.json'; path.write_text(json.dumps(valid()))
     run, execute = Mock(return_value=SimpleNamespace(returncode=2)), Mock()
+    if role is None:
+        monkeypatch.delenv(startup.RUNTIME_ROLE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(startup.RUNTIME_ROLE_ENV, role)
     monkeypatch.setattr(startup, 'OPERATOR_FILE', path)
     monkeypatch.setattr(startup.subprocess, 'run', run)
     monkeypatch.setattr(startup.os, 'execv', execute)
@@ -81,9 +90,86 @@ def test_starts_normal_bot_after_rejected_repair(tmp_path, monkeypatch):
 def test_timeout_still_starts_normal_bot_without_error_payload(tmp_path, monkeypatch, capsys):
     path = tmp_path / 'operator.json'; path.write_text(json.dumps(valid()))
     execute = Mock()
+    monkeypatch.delenv(startup.RUNTIME_ROLE_ENV, raising=False)
     monkeypatch.setattr(startup, 'OPERATOR_FILE', path)
     monkeypatch.setattr(startup.subprocess, 'run', Mock(side_effect=RuntimeError('secret-provider-message')))
     monkeypatch.setattr(startup.os, 'execv', execute)
     startup.main()
     execute.assert_called_once()
     assert 'secret-provider-message' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('role', ['standby', '', 'stand-by'])
+def test_only_active_role_can_run_operator_checkpoint(monkeypatch, role):
+    monkeypatch.setenv(startup.RUNTIME_ROLE_ENV, role)
+    monkeypatch.setenv(startup.OPERATOR_ENV, json.dumps(valid()))
+    checkpoint, run, execute = Mock(), Mock(), Mock()
+    monkeypatch.setattr(startup, 'checkpoint_arguments', checkpoint)
+    monkeypatch.setattr(startup.subprocess, 'run', run)
+    monkeypatch.setattr(startup.os, 'execv', execute)
+
+    if role == 'standby':
+        startup.main()
+        execute.assert_called_once_with(sys.executable, [
+            sys.executable, '-u', str(startup.ROOT / 'scripts/invited_beta_bot.py'), 'serve',
+        ])
+    else:
+        with pytest.raises(SystemExit, match='Invalid PERSONAL_OS_RUNTIME_ROLE'):
+            startup.main()
+        execute.assert_not_called()
+    checkpoint.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize('with_credentials', [False, True])
+def test_standby_serves_public_http_without_loading_private_configuration(monkeypatch, with_credentials):
+    from scripts import closed_beta_bot, invited_beta_bot
+    from services import invited_beta_runtime
+
+    credentials = {
+        'TELEGRAM_BOT_TOKEN': 'synthetic-token',
+        'GOOGLE_OAUTH_CLIENT_ID': 'synthetic-client',
+        'GOOGLE_OAUTH_CLIENT_SECRET': 'synthetic-secret',
+        'GOOGLE_OAUTH_REDIRECT_URI': 'https://calendar.example/google/oauth/callback',
+    }
+    env = {'PERSONAL_OS_HTTP_PORT': '8080'}
+    if with_credentials:
+        env.update(credentials)
+    monkeypatch.setattr(os, 'environ', env)
+    monkeypatch.setattr(sys, 'argv', ['invited_beta_bot', 'serve'])
+    blocked = Mock(side_effect=AssertionError('Standby touched the active runtime'))
+    monkeypatch.setattr(invited_beta_bot, 'configuration', blocked)
+    monkeypatch.setattr(closed_beta_bot, 'instance_lock', blocked)
+    monkeypatch.setattr(invited_beta_runtime, 'Invitations', blocked)
+    monkeypatch.setattr(invited_beta_runtime, 'InvitedBot', blocked)
+    monkeypatch.setattr(invited_beta_bot.GoogleOAuthWeb, 'complete', blocked)
+
+    def expect_public_routes(server):
+        assert server.server_address == ('0.0.0.0', 8080)
+
+        def get(path):
+            request = BytesIO(f'GET {path} HTTP/1.0\r\n\r\n'.encode())
+            response = bytearray()
+            connection = SimpleNamespace(
+                makefile=lambda *_: request, sendall=response.extend, settimeout=lambda _: None,
+            )
+            server.finish_request(connection, ('127.0.0.1', 1234))
+            return response.decode()
+
+        for path in ('/', '/privacy', '/styles.css'):
+            assert get(path).startswith('HTTP/1.0 200 ')
+        health = get('/healthz')
+        assert health.startswith('HTTP/1.0 200 ')
+        assert 'Runtime role: standby.' in health
+        assert re.search(r'Release fingerprint: [0-9a-f]{64}\. Runtime fingerprint: [0-9a-f]{16}\.$', health)
+        for path in ('/google/oauth/callback?state=synthetic&code=synthetic',
+                     '/google/oauth/complete', '/google/oauth/error', '/data'):
+            assert get(path).startswith('HTTP/1.0 404 ')
+
+    # Feed the real request handler without opening a TCP port.
+    monkeypatch.setattr(ThreadingHTTPServer, 'server_bind', lambda self: None)
+    monkeypatch.setattr(ThreadingHTTPServer, 'server_activate', lambda self: None)
+    monkeypatch.setattr(ThreadingHTTPServer, 'serve_forever', expect_public_routes)
+    monkeypatch.setattr(os, 'umask', Mock())
+    assert invited_beta_bot.main() == 0
+    blocked.assert_not_called()

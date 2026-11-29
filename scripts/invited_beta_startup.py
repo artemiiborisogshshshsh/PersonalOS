@@ -1,6 +1,6 @@
-"""Start the bot after an explicitly configured, supervised local checkpoint.
+"""Start the active bot or the public HTTP standby.
 
-The optional operator file lives on the private runtime volume, never in git.
+On the active bot, an explicit operator checkpoint may run before startup.
 An absent/malformed/rejected repair must not take the existing bot offline.
 """
 from pathlib import Path
@@ -15,6 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 OPERATOR_FILE = Path('/data/operator_partial_checkpoint.json')
 OPERATOR_ENV = 'PERSONAL_OS_OPERATOR_CHECKPOINT'
+RUNTIME_ROLE_ENV = 'PERSONAL_OS_RUNTIME_ROLE'
 FIELDS = {'user_id', 'expected_digest', 'old_rows', 'new_classes',
           'new_preparations', 'absent_preparations'}
 
@@ -48,6 +49,13 @@ def checkpoint_arguments(path, raw=None):
 
 
 def main():
+    role = os.environ.get(RUNTIME_ROLE_ENV, 'active')
+    if role == 'standby':
+        os.execv(sys.executable, [sys.executable, '-u', str(ROOT / 'scripts/invited_beta_bot.py'), 'serve'])
+        return
+    if role != 'active':
+        raise SystemExit('Invalid PERSONAL_OS_RUNTIME_ROLE. Expected active or standby.')
+
     try:
         args = checkpoint_arguments(OPERATOR_FILE, os.environ.get(OPERATOR_ENV))
         if args:

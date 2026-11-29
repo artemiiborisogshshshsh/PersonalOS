@@ -15,13 +15,12 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from services.release_confirmation import (  # noqa: E402
     DEPLOYMENT_ENVIRONMENT, GITHUB_API, GITHUB_REPOSITORY, HEALTH_URL,
-    manifest_confirmation_digest, valid_released_manifest,
+    manifest_confirmation_digest, matches_active_release_health, valid_released_manifest,
 )
 from services.release_delivery import release_artifact_fingerprint  # noqa: E402
 
 
 _SHA = re.compile(r'^[0-9a-f]{40}$')
-_FINGERPRINT_LINE = re.compile(r'Release fingerprint: ([0-9a-f]{64})\.')
 MAX_WAIT_SECONDS = 15 * 60
 HEALTH_INTERVAL_SECONDS = 15
 
@@ -74,7 +73,8 @@ def confirm_amvera_release(root, source_sha, token, *, get=None, post=None,
 
     base = f'{GITHUB_API}/repos/{GITHUB_REPOSITORY}/deployments'
     payload = {'source_branch': 'main', 'release_id': manifest['id'],
-               'artifact_fingerprint': fingerprint, 'manifest_sha256': digest}
+               'artifact_fingerprint': fingerprint, 'manifest_sha256': digest,
+               'health_url': HEALTH_URL}
     created = _api_post(post, base, token, {
         'ref': source_sha, 'task': 'deploy:amvera-confirmation', 'auto_merge': False,
         'required_contexts': [], 'environment': DEPLOYMENT_ENVIRONMENT,
@@ -100,8 +100,7 @@ def confirm_amvera_release(root, source_sha, token, *, get=None, post=None,
     while clock() < deadline:
         try:
             health = get(HEALTH_URL, timeout=(3, 8), allow_redirects=False)
-            match = _FINGERPRINT_LINE.search(health.text) if health.status_code == 200 else None
-            if match and match.group(1) == fingerprint:
+            if matches_active_release_health(health, fingerprint):
                 if matching_since is None:
                     matching_since = clock()
                 elif clock() - matching_since >= HEALTH_INTERVAL_SECONDS:

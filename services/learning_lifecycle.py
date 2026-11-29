@@ -146,6 +146,16 @@ class LearningLifecycleStore:
         with self._transaction(write=False) as state:
             return deepcopy(state['lessons'][lesson_id])
 
+    def weekly_overview_data(self):
+        """Read a consistent local snapshot without including homework materials."""
+        with self._transaction(write=False) as state:
+            lessons = [{key: lesson.get(key) for key in
+                        ('course', 'active', 'completed', 'homework_state', 'due_at')}
+                       for lesson in state['lessons'].values()]
+            feedback = [{key: entry.get(key) for key in ('block', 'stage', 'outcome', 'actual_minutes')}
+                        for entry in state.get('preparation_feedback', {}).values()]
+            return deepcopy((list(state.get('blocks', {}).values()), feedback, lessons))
+
     def reconcile_lessons(self, events, aliases=None):
         """Merge a full source snapshot. Explicit old UID -> new UID aliases
         preserve identity across source UID changes; ambiguous rows stay distinct.

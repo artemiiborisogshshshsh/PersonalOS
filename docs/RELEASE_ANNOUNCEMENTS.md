@@ -1,6 +1,6 @@
 # Release announcements
 
-Announcements remain opt-in. The existing local receipt mode is unchanged.
+Announcements remain opt-in. The existing local receipt file format is unchanged.
 The optional PERSONAL_OS_RELEASE_CONFIRMATION=github mode replaces the
 operator-written receipt with a read-only GitHub observer, while the repository
 workflow records confirmation metadata only after Amvera serves the expected
@@ -14,12 +14,12 @@ the GitHub workflow checks out the exact event SHA. If the manifest is still a
 draft, it exits without creating a deployment record. For a released manifest,
 the workflow creates a GitHub deployment record for that SHA in the
 amvera-production environment. The record payload binds the release ID, the
-artifact fingerprint, and a SHA-256 digest of the manifest id, text, and status.
-It then polls the fixed Amvera health URL for up to 15 minutes without following
-redirects. Two consecutive responses, 15 seconds apart, must report the exact
-artifact fingerprint before the workflow marks the deployment successful. Any
-failed request, non-200 response, redirect, or mismatching fingerprint resets
-the consecutive-match count. Timeout records failure.
+artifact fingerprint, the manifest digest and the active Moscow health URL.
+The workflow polls the fixed `personalMa` health URL for up to 15 minutes
+without following redirects. Two consecutive responses, 15 seconds apart,
+must report the exact artifact fingerprint and `Runtime role: active.`.
+A failed request, an unrecognized or standby role, or a fingerprint mismatch
+resets the count. Timeout records failure.
 
 This confirmation is supported for the current single Amvera replica. A
 load-balanced public health URL cannot prove that every replica has finished
@@ -41,7 +41,8 @@ than once every five minutes, with the check interval persisted under the
 announcement state directory across restarts. It accepts only a deployment in
 the fixed repository and environment, for a 40-character source SHA, created
 by github-actions[bot], with the matching release ID, manifest digest, and
-artifact fingerprint in its payload, and with latest status success. The
+artifact fingerprint and Moscow health URL in its payload, and with latest
+status success. The bot also checks the current active health before delivery. The
 workflow is restricted to the default main ref. GitHub Actions bot identity is
 a repository-wide trust boundary: any repository workflow able to create a
 matching deployment record is trusted by this observer.
@@ -57,14 +58,18 @@ fingerprint binds the deployed application files.
 
 The channel is fixed to @myaicalendar_updates. Publishing requires either the
 explicit existing-bot opt-in or a dedicated announcement token. The current
-Amvera deployment already has the main-bot opt-in and state/health settings;
-enable GitHub confirmation by setting:
+Amvera deployment uses the main-bot opt-in and announcement state settings.
+For the active Moscow instance, set the health URL to the verified HTTPS endpoint
+and enable GitHub confirmation with the following settings.
 
 ~~~text
 PERSONAL_OS_RELEASE_CONFIRMATION=github
+PERSONAL_OS_ANNOUNCEMENT_HEALTH_URL=https://personalma-borisov1artemii1.msk1.amvera.tech/healthz
 ~~~
 
 In GitHub mode, the manifest defaults to the bundled releases/current.json.
+The active Moscow host must serve `/healthz` before cutover. The Warsaw
+standby response cannot confirm a release.
 PERSONAL_OS_RELEASE_MANIFEST may instead name a relative path beneath the
 deployed code root; absolute paths, traversal, and symlinked paths are rejected.
 The announcement state directory and exact configured Amvera health URL remain
@@ -93,7 +98,8 @@ The workflow and observer never manufacture or auto-release a draft.
 When PERSONAL_OS_RELEASE_CONFIRMATION is unset, the backward-compatible local
 receipt mode still requires absolute paths for PERSONAL_OS_RELEASE_MANIFEST,
 PERSONAL_OS_RELEASE_RECEIPT, and PERSONAL_OS_ANNOUNCEMENT_DIR, plus the HTTPS
-health URL and publisher configuration. Its success receipt is written by an
+health URL and publisher configuration. The endpoint must report the exact
+artifact fingerprint and `Runtime role: active.`. The success receipt is written by an
 external deployment operator only after deployment and smoke checks succeed:
 
 ~~~json

@@ -14,6 +14,7 @@ from services.release_delivery import ReleaseAnnouncementDelivery, release_artif
 
 SHA = 'a' * 40
 FINGERPRINT = 'b' * 64
+WARSAW_HEALTH_URL = 'https://personalwaw-borisov1artemii1.waw0.amvera.tech/healthz'
 
 
 def response(status, payload):
@@ -26,6 +27,7 @@ def deployment(**changes):
         'creator': {'login': GITHUB_CREATOR},
         'payload': {'source_branch': 'main', 'release_id': 'release-2',
                     'artifact_fingerprint': FINGERPRINT,
+                    'health_url': HEALTH_URL,
                     'manifest_sha256': manifest_confirmation_digest(
                         {'id': 'release-2', 'text': 'Release notes', 'status': 'released'})},
     }
@@ -76,6 +78,22 @@ def test_confirmation_accepts_matching_trusted_main_success(tmp_path):
         return response(200, [{'state': 'success', 'creator': {'login': GITHUB_CREATOR}}])
     observer = GitHubReleaseConfirmation(tmp_path / 'state', get=get, clock=lambda: 1000)
     assert observer.confirm(released_manifest(), FINGERPRINT) == {'status': 'confirmed', 'revision': SHA}
+
+
+@pytest.mark.parametrize('health_url', [None, WARSAW_HEALTH_URL])
+def test_confirmation_rejects_deployments_without_moscow_health_attestation(tmp_path, health_url):
+    record = deployment()
+    record['payload'].pop('health_url')
+    if health_url is not None:
+        record['payload']['health_url'] = health_url
+
+    def get(url, **kwargs):
+        if url.endswith('/deployments'):
+            return response(200, [record])
+        return response(200, [{'state': 'success', 'creator': {'login': GITHUB_CREATOR}}])
+
+    observer = GitHubReleaseConfirmation(tmp_path / 'state', get=get, clock=lambda: 1000)
+    assert observer.confirm(released_manifest(), FINGERPRINT) == {'status': 'pending'}
 
 
 def test_confirmation_does_not_reuse_success_for_a_different_announcement_mode(tmp_path):
@@ -169,8 +187,9 @@ def test_confirmation_workflow_creates_deployment_then_success_only_after_health
             return response(201, {'id': 23, 'sha': SHA, 'environment': DEPLOYMENT_ENVIRONMENT})
         return response(201, {})
     def get(url, **kwargs):
-        health_calls.append(url)
-        return SimpleNamespace(status_code=200, text=f'Release fingerprint: {fingerprint}.')
+        assert kwargs == {'timeout': (3, 8), 'allow_redirects': False}
+        health_calls.append((url, now[0]))
+        return SimpleNamespace(status_code=200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.')
     now = [0]
     def sleep(duration):
         now[0] += duration
@@ -185,18 +204,26 @@ def test_confirmation_workflow_creates_deployment_then_success_only_after_health
     payload = posts[0][1]['json']['payload']
     assert payload == {'source_branch': 'main', 'release_id': 'release-2',
                        'artifact_fingerprint': fingerprint,
+                       'health_url': HEALTH_URL,
                        'manifest_sha256': manifest_confirmation_digest(manifest)}
-    assert health_calls == [HEALTH_URL, HEALTH_URL]
+    assert HEALTH_URL == 'https://personalma-borisov1artemii1.msk1.amvera.tech/healthz'
+    assert health_calls == [(HEALTH_URL, 0), (HEALTH_URL, 15)]
 
 
-def test_confirmation_requires_two_spaced_matching_health_reads(tmp_path):
+@pytest.mark.parametrize('second_read', [
+    'Runtime role: active. Release fingerprint: stale.',
+    'Runtime role: standby. Release fingerprint: {fingerprint}.',
+    'Release fingerprint: {fingerprint}.',
+    'Runtime role: active. Runtime role: standby. Release fingerprint: {fingerprint}.',
+])
+def test_confirmation_requires_two_spaced_active_matching_health_reads(tmp_path, second_read):
     manifest = released_manifest()
     root = fake_root(tmp_path, manifest)
     fingerprint = release_artifact_fingerprint(root)
     posts = []
     health = iter([
-        f'Release fingerprint: {fingerprint}.',
-        'Release fingerprint: ' + 'c' * 64 + '.',
+        f'Runtime role: active. Release fingerprint: {fingerprint}.',
+        second_read.format(fingerprint=fingerprint),
     ])
     def post(url, **kwargs):
         posts.append((url, kwargs))
@@ -234,7 +261,7 @@ def test_github_mode_synthesizes_receipt_from_observed_sha_and_keeps_restart_ded
     requests = []
     def get(url, **kwargs):
         requests.append(url)
-        return SimpleNamespace(status_code=200, text=f'Release fingerprint: {fingerprint}.')
+        return SimpleNamespace(status_code=200, text=f'Runtime role: active. Release fingerprint: {fingerprint}.')
     posts = []
     def post(url, **kwargs):
         posts.append((url, kwargs))

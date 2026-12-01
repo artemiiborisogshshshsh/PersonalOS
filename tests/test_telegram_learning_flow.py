@@ -622,6 +622,7 @@ def test_preparation_feedback_normal_invited_transport_replays_saved_receipt(tmp
         return Mock(json=Mock(return_value={'ok': True, 'result': {'message_id': 5000 + len(outgoing)}}))
 
     monkeypatch.setattr('services.telegram_schedule_bot.requests.post', post)
+    monkeypatch.setattr('services.telegram_schedule_bot.requests.Session.post', staticmethod(post))
     prompt = deliver_feedback_prompt(app, block)
     writes = list(calendar.writes)
     revision = app.learning.store.calendar_revision()

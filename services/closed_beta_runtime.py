@@ -1845,9 +1845,13 @@ class ClosedBetaApplication:
                 return self.reply('Не все подготовки согласованы. Нужен новый предпросмотр; записи не было.')
             owned_ids = self._verified_preparation_ids(operation)
             for block in operation.blocks:
-                if any((event.calendar_id, event.event_id) not in owned_ids and event.start < block.end and event.end > block.start
-                       for event in busy):
-                    return self.reply('Появилось пересечение с другим событием. Запись остановлена; открой /weekly_preview.')
+                conflict = next((event for event in busy
+                                 if (event.calendar_id, event.event_id) not in owned_ids
+                                 and event.start < block.end and event.end > block.start), None)
+                if conflict is not None:
+                    reason = ('В Calendar появился конфликт.' if conflict.calendar_id is not None
+                              else 'Появилось пересечение с занятием по репетиторству.')
+                    return self.reply(f'{reason} Запись остановлена; открой /weekly_preview.')
             # Journal precedes ALL writes, including classes, for restart safety.
             operation.projection_pending = True
             self.operations.save(operation)

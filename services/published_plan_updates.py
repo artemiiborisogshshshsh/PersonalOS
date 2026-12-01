@@ -935,9 +935,13 @@ class PublishedPlanUpdates:
             if not old or old['data'] != row['data']:
                 if data.dtstart <= now or old and decode(old['data']).dtstart <= now and not verified_move:
                     raise PlanConflict('Время изменяемого события уже наступило. Нужен разбор оператором.')
-                if any((item.calendar_id, item.event_id) not in owned
-                       and item.start < data.dtend and item.end > data.dtstart for item in busy):
-                    raise PlanConflict('Появилось пересечение с другим событием. Запись остановлена; нужен новый preview.')
+                conflict = next((item for item in busy
+                                 if (item.calendar_id, item.event_id) not in owned
+                                 and item.start < data.dtend and item.end > data.dtstart), None)
+                if conflict is not None:
+                    reason = ('В Calendar появился конфликт.' if conflict.calendar_id is not None
+                              else 'Появилось пересечение с занятием по репетиторству.')
+                    raise PlanConflict(f'{reason} Запись остановлена; нужен новый preview.')
         return remotes
 
     def preview(self, operation, settings, now, events, signature, busy):
@@ -2076,10 +2080,15 @@ class PublishedPlanUpdates:
                 target = decode(row['data'])
                 changed_time = old is None or any(row['data'][field] != old['data'][field]
                                                   for field in ('dtstart', 'dtend'))
-                if changed_time and target.dtend > fresh_now and any(
-                        (item.calendar_id, item.event_id) not in owned
-                        and item.start < target.dtend and item.end > target.dtstart for item in busy):
-                    raise PlanConflict('Появилось пересечение с другим событием. '
+                if not changed_time or target.dtend <= fresh_now:
+                    continue
+                conflict = next((item for item in busy
+                                 if (item.calendar_id, item.event_id) not in owned
+                                 and item.start < target.dtend and item.end > target.dtstart), None)
+                if conflict is not None:
+                    reason = ('В Calendar появился конфликт с личным событием.' if conflict.calendar_id is not None
+                              else 'Появилось пересечение с занятием по репетиторству.')
+                    raise PlanConflict(f'{reason} '
                                        'Запись остановлена; сохранённый журнал требует нового свободного окна.')
             return results
 

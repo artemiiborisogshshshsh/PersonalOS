@@ -937,3 +937,16 @@ def test_tpu_outage_shows_saved_schedule_without_an_approval(tmp_path, monkeypat
     assert reply['buttons'] == []
     assert app.pending is None
     assert not app.adapter.writes
+
+
+def test_parsed_export_returns_independent_events_and_revalidates_changed_bytes(tmp_path):
+    source = SimpleNamespace(id='local', display_name='Schedule', kind='local_file', location=tmp_path / 'plan.ics')
+    source.location.write_bytes(ICS)
+    reader = PilotSource(None)
+    reader.events(source)[0].uid = 'changed-by-caller'
+    assert reader.events(source)[0].uid == 'pilot-lecture'
+    source.location.write_bytes(ICS.replace(b'pilot-lecture', b'another-lecture'))
+    assert reader.events(source)[0].uid == 'another-lecture'
+    source.location.write_bytes(ICS.replace(b'DTEND:', b'INVALID:'))
+    with pytest.raises(ValueError):
+        reader.events(source)

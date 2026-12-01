@@ -166,19 +166,19 @@ class PilotSource(ScheduleSourceService):
     def __init__(self, state_store, fetcher=fetch_tpu_group_schedule):
         super().__init__(state_store)
         self.fetcher = fetcher
+        self._parsed_export = (None, ())
 
     def _read(self, source):
         if source.kind == 'local_file':
             content = Path(source.location).read_bytes()
-            self._preview(source, content)
-            return content
-        if source.kind != 'tpu_group_page':
+        elif source.kind != 'tpu_group_page':
             raise ValueError('Only TPU is supported in this pilot')
-        if self.fetcher is fetch_tpu_group_schedule:
+        elif self.fetcher is fetch_tpu_group_schedule:
             content = tpu_preview_cache.read(source.location, self._fetch)
         else:
             content = self._fetch(source.location)
-        self._preview(source, content)
+        if content != self._parsed_export[0]:
+            self._preview(source, content)
         return content
 
     def _fetch(self, location, now=None):
@@ -190,15 +190,20 @@ class PilotSource(ScheduleSourceService):
 
     def events(self, source):
         content = self._read(source)
+        cached_content, events = self._parsed_export
+        if content == cached_content:
+            return [replace(event) for event in events]
         with TemporaryDirectory(prefix='personalos-parse-') as directory:
             path = Path(directory) / 'schedule.ics'
             path.write_bytes(content)
-            return [UniversityEvent(
+            events = [UniversityEvent(
                 uid=row['uid'], summary=row['summary'], description=row['description'],
                 location=row['location'], dtstart=row['dtstart'], dtend=row['dtend'],
                 event_type=EventType.from_string(row['event_type'] or ''), is_group_event=True,
                 status=UniversityEventStatus.from_string(row['status']), sequence=row['sequence'],
             ) for row in parse_ics(path)]
+        self._parsed_export = (content, events)
+        return [replace(event) for event in events]
 
 
 class ClosedBetaApplication:
@@ -1243,7 +1248,8 @@ class ClosedBetaApplication:
         def local(value):
             return value.astimezone(zone) if value.tzinfo else value.replace(tzinfo=zone)
         raw = [replace(event, dtstart=local(event.dtstart), dtend=local(event.dtend)) for event in raw]
-        if not self.snapshot._load()['source_events']:
+        snapshot = self.snapshot._load()
+        if not snapshot['source_events']:
             self.handler.initialize_attendance_defaults(raw)
         prefs = AttendancePreferenceStore.load(self.directory / 'attendance_preferences.json')
         operations = list(self.operations.load_all().values()) if self.updates else []
@@ -1257,7 +1263,6 @@ class ClosedBetaApplication:
             recovery_history = base.get('recovery_history', {})
             historical.update(uid for uid, item in recovery_history.items()
                               if item.get('row', {}).get('kind') == 'class')
-            snapshot = self.snapshot._load()
             saved_events = {event.id: event for event in snapshot['personal_events']}
             saved_sources = {event.uid: event for event in snapshot['source_events']}
             source_namespace = (tpu_group_identity_namespace(source.location)
@@ -1408,7 +1413,7 @@ class ClosedBetaApplication:
                 data = row.get('data', {})
                 if data.get('system_source_event_id'):
                     published_source_ids.add(data['system_source_event_id'])
-        prior_personal_ids = {event.id for event in self.snapshot.personal_events()}
+        prior_personal_ids = {event.id for event in snapshot['personal_events']}
         try:
             result = self.snapshot.reconcile(raw, AttendanceRuleService(PersonalAttendanceRule(
                 id='pilot-attendance', description='Pilot attendance',
@@ -1525,7 +1530,8 @@ class ClosedBetaApplication:
         elif unresolved:
             raise ValueError('Source change needs operator review')
         preferred = self.learning.preference_events(result.personal_events)
-        self.learning.store.reconcile_lessons(preferred)
+        with preview_stage('lesson_reconcile'):
+            self.learning.store.reconcile_lessons(preferred)
         signature_candidates = self.learning.enrich_events([
             event for event in preferred if event.id not in excluded_unpublished
             and (not self.updates or event.id not in historical)])

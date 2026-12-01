@@ -34,7 +34,7 @@ from services.class_calendar_recovery import inspect_recovery, apply_recovery, s
 from services.schedule_source_service import ScheduleSourceService
 from services.telegram_onboarding_handler import TelegramOnboardingHandler
 from services.telegram_schedule_bot import TelegramScheduleBot
-from services.tpu_preview_cache import reuse_tpu_preview, tpu_preview_cache
+from services.tpu_preview_cache import shared_tpu_observation, tpu_background_wave, tpu_preview_cache
 from services.tpu_schedule_source import fetch_tpu_group_schedule, tpu_group_identity_namespace
 from services.university_schedule_source import UniversityScheduleFetchError
 from services.university_snapshot_store import UniversitySnapshotStore, ProtectedHistoryConflict
@@ -174,8 +174,8 @@ class PilotSource(ScheduleSourceService):
             return content
         if source.kind != 'tpu_group_page':
             raise ValueError('Only TPU is supported in this pilot')
-        if self.fetcher is fetch_tpu_group_schedule and reuse_tpu_preview.get():
-            content = tpu_preview_cache.get(source.location, self._fetch)
+        if self.fetcher is fetch_tpu_group_schedule:
+            content = tpu_preview_cache.read(source.location, self._fetch)
         else:
             content = self._fetch(source.location)
         self._preview(source, content)
@@ -811,6 +811,7 @@ class ClosedBetaApplication:
         lines.extend(unplaced_preparation_lines(getattr(current, 'no_slot_reasons', {}), after, timezone_name))
         return '\n'.join(lines)
 
+    @tpu_background_wave()
     def _refresh_background_schedule(self, timezone_name):
         operations = list(self.operations.load_all().values())
         if not self.updates or len(operations) != 1 or operations[0].status != 'confirmed':
@@ -1601,11 +1602,9 @@ class ClosedBetaApplication:
         denied = self.access.guard()
         if denied:
             return denied
-        # The scheduled check has already read the source directly for
-        # cancellations. Don't replace that observation with a cached preview.
-        cache_token = reuse_tpu_preview.set(not background)
         try:
-            response = self._preview_permitted(background=True) if background else self._preview_permitted()
+            with shared_tpu_observation(background=background):
+                response = self._preview_permitted(background=True) if background else self._preview_permitted()
         except UniversityScheduleFetchError:
             if background:
                 raise
@@ -1613,8 +1612,6 @@ class ClosedBetaApplication:
             _logger.warning('TPU preview unavailable; showing saved schedule')
             return self.reply('Не удалось загрузить расписание ТПУ. Сохранённые данные могут быть устаревшими. '
                               'Для обновления повтори запрос позже.\n\n' + self.access.saved_schedule_text())
-        finally:
-            reuse_tpu_preview.reset(cache_token)
         if (self.access._state().get('resume_required') and not self.pending
                 and 'Этот план уже опубликован' in response.get('text', '')):
             token = uuid4().hex

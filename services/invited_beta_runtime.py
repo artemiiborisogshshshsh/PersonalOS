@@ -19,6 +19,7 @@ import requests
 from services.preview_timing import measure_preview, preview_buttons, record_transport, transport_route
 from services.closed_beta_runtime import ClosedBetaApplication
 from services.telegram_schedule_bot import TelegramScheduleBot
+from services.tpu_preview_cache import tpu_background_wave
 from services.telegram_voice_transcription import (
     DAILY_LIMIT, VoiceFailure, VoiceQuotaExhausted, groq_free_api_key, transcribe_voice, valid_voice,
 )
@@ -368,6 +369,7 @@ class InvitedBot(TelegramScheduleBot):
         except Exception:
             return {'text': self.FAILURE, 'buttons': []}
 
+    @tpu_background_wave()
     def run_learning_tick(self, foreground_pending=None):
         # Discover persisted applications too: notifications survive a bot restart
         # before that user sends another message.

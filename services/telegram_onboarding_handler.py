@@ -26,6 +26,8 @@ from services.schedule_source_service import ScheduleSourceService
 from services.telegram_attendance_onboarding import TelegramAttendanceOnboarding
 from services.telegram_attendance_editor import TelegramAttendanceEditor
 from services.telegram_task_planning import TelegramTaskPlanningFlow
+from services.tpu_preview_cache import shared_tpu_observation
+from services.university_schedule_source import UniversityScheduleFetchError
 from services.user_planning_profile_store import (
     COMMUNICATION_STYLES, UserPlanningProfileStore, normalize_communication_style,
 )
@@ -251,6 +253,7 @@ class TelegramOnboardingHandler:
     def _looks_like_tpu_link(value: str) -> bool:
         return 'ro-rasp.tpu.ru/gruppa_' in value and value.startswith(('https://', 'http://'))
 
+    @shared_tpu_observation()
     def _connect_tpu(self, url: str) -> dict:
         if not url:
             return {
@@ -273,7 +276,7 @@ class TelegramOnboardingHandler:
             self.source_service.activate(self.account.id, source.id)
             response = self.onboarding.source_connected(source.id)
             self.initialize_attendance_defaults(self._active_source_events())
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, UniversityScheduleFetchError):
             # Provider details may include URLs/tokens; keep the user-facing
             # reply useful without exposing either.
             return {
@@ -290,6 +293,7 @@ class TelegramOnboardingHandler:
             ),
         }
 
+    @shared_tpu_observation()
     def _attendance_start(self) -> dict:
         self._attendance_editor = None
         try:
@@ -304,7 +308,7 @@ class TelegramOnboardingHandler:
             if response.get('attendance_complete'):
                 self._record_milestone('attendance_completed')
             return response
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, UniversityScheduleFetchError):
             self._attendance_session = None
             return {
                 'text': 'Источник расписания недоступен для настройки посещаемости. Повтори /connect_tpu.',
@@ -373,6 +377,7 @@ class TelegramOnboardingHandler:
         source = state.sources[state.active_source_id]
         return state.active_source_id, source.kind, source.location
 
+    @shared_tpu_observation()
     def attendance_editor_start(self) -> dict:
         self._attendance_session = None
         logger = logging.getLogger(__name__)
@@ -395,7 +400,7 @@ class TelegramOnboardingHandler:
             return reply
         except Exception as error:
             logger.warning('Attendance editor failed at %s (%s).', stage, type(error).__name__)
-            if not isinstance(error, (OSError, KeyError, ValueError)):
+            if not isinstance(error, (OSError, KeyError, ValueError, UniversityScheduleFetchError)):
                 raise
             self._attendance_editor = None
             return {'text': 'Не удалось открыть расписание. Проверь источник через /connect_tpu и повтори /manage.',

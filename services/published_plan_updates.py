@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from models import EventType, PersonalEventState
 from services.preview_timing import preview_stage
+from services.tpu_preview_cache import shared_tpu_observation
 from services.attendance_preferences import AttendancePreferenceStore
 from services.adaptive_preparation_service import AdaptivePreparationService
 from services.calendar_availability_service import CalendarAvailabilityService
@@ -1681,7 +1682,9 @@ class PublishedPlanUpdates:
         previous = operation.pending_plan_update
         if previous and not previous.get('automatic_explicit'):
             return ''
-        settings, now, events, signature, busy = self.app._inputs(allow_source_review=True)
+        # The actual deletion revalidates the source outside the discovery wave.
+        with shared_tpu_observation(background=True):
+            settings, now, events, signature, busy = self.app._inputs(allow_source_review=True)
         classes, rows = self.deletion_targets(operation, events, explicit_only=True, now=now)
         if not rows and not previous:
             return ''

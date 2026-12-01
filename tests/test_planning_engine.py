@@ -395,6 +395,39 @@ def test_each_preparation_uses_the_latest_occupied_intervals():
     assert engine.evaluate_item_slot(items[0], adjacent, schedule) == 0.0
 
 
+def test_custom_score_can_copy_and_edit_a_candidate_schedule():
+    from copy import deepcopy
+
+    start = datetime(2026, 9, 1, 10)
+    item = PlanningItem('prep', 'Prep', '', PlanningItemType.PREPARATION_BLOCK,
+                        duration_minutes=30, metadata={'is_preparation': True})
+    breaks = PreparationBreakConstraint()
+
+    def what_if(item, slot, schedule):
+        alternate = deepcopy(schedule)
+        alternate.slots.append(TimeSlot(slot.start - timedelta(minutes=30), slot.start, scheduled_item_id=item.id))
+        assert breaks.evaluate(item, slot, alternate) == float('-inf')
+        return 0.0
+
+    engine = PlanningEngine(constraints=[breaks], scoring_functions=[what_if], num_candidates=1)
+    result = engine.schedule_items([item], start, start + timedelta(hours=1), 5)
+    assert [placed.id for placed in result.get_scheduled_items()] == [item.id]
+
+
+def test_direct_gap_scoring_handles_mixed_zones_across_dst():
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    berlin = ZoneInfo('Europe/Berlin')
+    local_end = datetime(2026, 10, 25, 2, 30, tzinfo=berlin, fold=0)
+    utc_end = datetime(2026, 10, 25, 0, 45, tzinfo=timezone.utc)
+    start = datetime(2026, 10, 25, 4, tzinfo=berlin)
+    item = PlanningItem('prep', 'Prep', '', PlanningItemType.CUSTOM)
+    schedule = Schedule(slots=[TimeSlot(end - timedelta(minutes=5), end, scheduled_item_id='busy')
+                               for end in (utc_end, local_end)])
+    assert PlanningEngine()._score_gap_minimization(item, TimeSlot(start, start + timedelta(hours=1)), schedule) == -0.75
+
+
 def test_schedule_simple_items():
     """Test scheduling simple items without conflicts."""
     engine = PlanningEngine()

@@ -56,6 +56,7 @@ class GoogleCalendarAdapter(CalendarAdapter):
 
     # Color mapping for event types (Google Calendar color IDs)
     DEFAULT_HTTP_TIMEOUT_SECONDS = 20.0
+    IDENTITY_BATCH_LIMIT = 100
 
     COLOR_MAP = {
         'ЛК': '1',  # blue
@@ -830,20 +831,31 @@ class GoogleCalendarAdapter(CalendarAdapter):
 
     def get_preview_event_pairs(self, calendar_id: str, identities: Dict[str, Optional[str]], *, exact_uids=()):
         """Index a fresh collection for ordinary previews; verify exceptions by exact reads."""
+        forced = {uid: event_id for uid, event_id in identities.items() if not event_id or uid in exact_uids}
+        if len(forced) == len(identities):
+            with preview_stage('calendar_preview_exact_fallback'):
+                return self.get_event_pairs(calendar_id, forced)
+
+        # One UID query plus an ID query for each known provider ID.
+        forced_requests = len(forced) + sum(bool(event_id) for event_id in forced.values())
+        pairs = {}
         by_uid = {}
         by_id = {}
         page_token = None
         with preview_stage('calendar_preview_collection'):
             # Bound the scan for unexpectedly large calendars. Exact reads
             # remain available if we cannot index the complete collection.
-            for _ in range(4):
-                def read_page():
-                    with preview_stage('calendar_preview_events_list'):
-                        return self.service.events().list(
-                            calendarId=calendar_id, pageToken=page_token, maxResults=250,
-                        ).execute()
-
-                page = retry_read(read_page, reconnect=lambda: self.service._http.close())
+            for page_index in range(4):
+                request = self.service.events().list(calendarId=calendar_id, pageToken=page_token, maxResults=250)
+                with preview_stage('calendar_preview_events_list'):
+                    if page_index == 0 and 0 < forced_requests < self.IDENTITY_BATCH_LIMIT:
+                        responses = self._read_event_pair_responses(calendar_id, forced, first_page=request)
+                        page = responses[None][0]
+                        pairs = self._decode_event_pairs(forced, responses)
+                    elif isinstance(request, CalendarReadRequest):
+                        page = request.execute()  # The production request already retries GETs.
+                    else:
+                        page = retry_read(request.execute, reconnect=lambda: self.service._http.close())
                 for item in page.get('items', []):
                     uid = item.get('iCalUID')
                     event_id = item.get('id')
@@ -855,12 +867,13 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 if not page_token:
                     break
 
-        pairs = {}
         exact = {}
         for uid, saved_id in identities.items():
+            if uid in pairs:
+                continue
             matches = by_uid.get(uid, [])
             saved_matches = by_id.get(saved_id, [])
-            if (uid not in exact_uids and not page_token and saved_id and len(matches) == len(saved_matches) == 1
+            if (uid not in forced and not page_token and len(matches) == len(saved_matches) == 1
                     and matches[0] is saved_matches[0] and matches[0].get('status') == 'confirmed'
                     and not any(field in matches[0] for field in ('recurrence', 'recurringEventId'))):
                 pairs[uid] = (matches[0], saved_matches[0])
@@ -873,7 +886,7 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 pairs.update(self.get_event_pairs(calendar_id, exact))
         return pairs
 
-    def _execute_read_batch(self, entries, stage, *, allow_missing=False):
+    def _execute_read_batch(self, entries, stage, *, allow_missing=()):
         observed = {}
         batch = self.service.new_batch_http_request()
         for index, (key, request) in enumerate(entries):
@@ -882,12 +895,12 @@ class GoogleCalendarAdapter(CalendarAdapter):
             batch.add(request, request_id=str(index), callback=received)
         with preview_stage(stage):
             batch.execute()
-        errors = [error for _, error in observed.values() if error is not None]
+        errors = [(key, error) for key, (_, error) in observed.items() if error is not None]
         # A permission or other permanent failure takes precedence over a transient error.
-        for error in errors:
-            if not transient_error(error) and not (allow_missing and self._was_already_deleted(error)):
+        for key, error in errors:
+            if not transient_error(error) and not (key in allow_missing and self._was_already_deleted(error)):
                 raise error
-        for error in errors:
+        for _, error in errors:
             if transient_error(error):
                 raise error
         return observed
@@ -900,7 +913,13 @@ class GoogleCalendarAdapter(CalendarAdapter):
         Any partial/error/ambiguous result invalidates the entire read. An
         archival reconciliation also rejects a contradictory exact UID result.
         """
+        responses = self._read_event_pair_responses(calendar_id, identities, retry_transient=retry_transient)
+        return self._decode_event_pairs(identities, responses, require_matching_uid=require_matching_uid)
+
+    def _read_event_pair_responses(self, calendar_id, identities, *, first_page=None, retry_transient=True):
         requests_to_send = []
+        if first_page is not None:
+            requests_to_send.append((None, first_page))
         for uid, event_id in identities.items():
             requests_to_send.append(((uid, 'uid'), self.service.events().list(
                 calendarId=calendar_id, iCalUID=uid)))
@@ -908,16 +927,22 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 requests_to_send.append(((uid, 'id'), self.service.events().get(
                     calendarId=calendar_id, eventId=event_id)))
         responses = {}
-        for offset in range(0, len(requests_to_send), 100):
-            entries = requests_to_send[offset:offset + 100]
+        for offset in range(0, len(requests_to_send), self.IDENTITY_BATCH_LIMIT):
+            entries = requests_to_send[offset:offset + self.IDENTITY_BATCH_LIMIT]
+            # A missing collection page is a calendar error. Only exact reads
+            # may return a tombstone or missing ID for the caller to reconcile.
+            identity_keys = {key for key, _ in entries if key is not None}
 
             def read_batch():
-                return self._execute_read_batch(entries, 'calendar_identity_http_batch', allow_missing=True)
+                return self._execute_read_batch(entries, 'calendar_identity_http_batch', allow_missing=identity_keys)
 
             with preview_stage('calendar_identity_batch_with_retries'):
                 observed = (retry_read(read_batch, reconnect=lambda: self.service._http.close())
                             if retry_transient else read_batch())
                 responses.update(observed)
+        return responses
+
+    def _decode_event_pairs(self, identities, responses, *, require_matching_uid=False):
         result = {}
         for uid, event_id in identities.items():
             collection, error = responses[(uid, 'uid')]

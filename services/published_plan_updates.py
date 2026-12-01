@@ -19,7 +19,7 @@ from services.preview_timing import preview_stage
 from services.tpu_preview_cache import shared_tpu_observation
 from services.attendance_preferences import AttendancePreferenceStore
 from services.adaptive_preparation_service import AdaptivePreparationService
-from services.calendar_availability_service import CalendarAvailabilityService
+from services.calendar_availability_service import CalendarAvailabilityService, include_bound_calendar
 from services.draft_operation_store import DraftOperationStore
 from services.learning_lifecycle import REMAINDER_PREFIX, plan_learning_preparations
 from services.weekly_plan_service import FixedCommitment
@@ -487,7 +487,7 @@ class PublishedPlanUpdates:
             return self.app.reply(detail + ' Записи в Calendar не было; открой /review_calendar.')
 
     def validate(self, operation, payload=None, *, preview=False, preview_reads=None,
-                 archived_etag_changes=None):
+                 archived_etag_changes=None, local_checkpoint=False):
         base = operation.published_plan
         if not base:
             raise PlanConflict('У этого плана нет снимка опубликованной версии. Нужна проверка оператором; миграции нет.')
@@ -495,7 +495,10 @@ class PublishedPlanUpdates:
         # Identity is pinned, never rediscovered by a mutable calendar title.
         if preview_reads is None or calendar not in preview_reads:
             with preview_stage('calendar_plan_calendar_list'):
-                if calendar not in {item['id'] for item in self.app.adapter.list_visible_calendars()}:
+                listed = self.app.adapter.list_visible_calendars()
+                if preview or local_checkpoint:
+                    listed = include_bound_calendar(self.app.adapter, listed, calendar)
+                if calendar not in {item['id'] for item in listed}:
                     raise PlanConflict('Опубликованный календарь недоступен.')
             if preview_reads is not None:
                 preview_reads[calendar] = {}
@@ -976,7 +979,7 @@ class PublishedPlanUpdates:
         # unacknowledged inserts. In particular, absence after an insert is not
         # evidence that the insert never happened.
         archive_drift = set()
-        remotes = self.validate(operation, journal, archived_etag_changes=archive_drift)
+        remotes = self.validate(operation, journal, archived_etag_changes=archive_drift, local_checkpoint=True)
         checkpoint = deepcopy(operation)
         previous_archives = {}
         for uid in sorted(archive_drift):
@@ -1070,6 +1073,104 @@ class PublishedPlanUpdates:
             'События в Google Calendar останутся на своих местах.', [[
                 {'text': 'Сверить частичную запись', 'callback_data': 'pilot:apply:' + token},
                 {'text': 'Отмена', 'callback_data': 'pilot:cancel'}]])
+
+    def preview_unavailable_calendar(self, operation, settings, now, events, busy):
+        """Calculate a personal schedule without treating an unreachable Calendar as empty."""
+        self.app.pending = None
+        base = operation.published_plan
+        horizon = settings.profile.planning_horizon_end(now)
+        zone = ZoneInfo(settings.profile.timezone)
+        decisions = base.get('manual_resolutions', {})
+        deleted = {uid for uid, decision in decisions.items() if decision['kind'] == 'deleted'}
+        excluded = deleted | (set(base.get('source_resolutions', ())) - base['rows'].keys())
+        effective = [replace(event, start_time=event.start_time.astimezone(zone), end_time=event.end_time.astimezone(zone))
+                     for event in self.effective_events(base, events)
+                     if event.id not in excluded and event.end_time > now and event.start_time < horizon
+                     and event.state in {PersonalEventState.CONFIRMED, PersonalEventState.MOVED,
+                                         PersonalEventState.EXPECTED}
+                     and str(event.metadata.get('source_status', '')).casefold() != 'cancelled']
+        selected = [event for event in effective
+                    if event.state in {PersonalEventState.CONFIRMED, PersonalEventState.MOVED}
+                    and event.metadata.get('attendance_choice') is not False]
+        excluded.update(event.id for event in events if event.state in {
+            PersonalEventState.CANCELLED, PersonalEventState.POSSIBLY_CANCELLED, PersonalEventState.NEEDS_REVIEW}
+            or event.metadata.get('attendance_choice') is False
+            or str(event.metadata.get('source_status', '')).casefold() == 'cancelled'
+            or event.metadata.get('auto_preparation') is False)
+        lessons = self.learning_lessons(base, effective)
+        suppressed = (self.learning_sources(lessons) | excluded | set(operation.completed_source_event_ids)
+                      | self.app.learning.store.feedback_covered_sources())
+        estimates = self.app.learning.store.future_preparation_minutes(effective)
+        planner = AdaptivePreparationService(settings.profile, preparation_minutes=estimates)
+        fixed = [*CalendarAvailabilityService(self.app.adapter).hard_commitments(busy),
+                 *settings.sleep_commitments(now, horizon), *settings.routine_commitments(now, horizon, effective)]
+        campus = planner._university_commitments(effective, now, horizon)
+        pinned = []
+        pinned_sources = {base['rows'][uid]['data']['system_source_event_id']
+                          for uid in deleted | set(operation.manually_deleted_block_ids)
+                          if base['rows'].get(uid, {}).get('kind') == 'preparation'}
+        for block in operation.blocks:
+            uid, source = block.id, block.source_event_id
+            decision = decisions.get(uid, {})
+            if uid in deleted or uid in operation.manually_deleted_block_ids:
+                pinned_sources.add(source)
+                continue
+            if source in excluded:
+                continue
+            moved = decision.get('row') if decision.get('kind') == 'moved' else None
+            if moved is None and decision.get('kind') == 'moved':
+                moved = base['rows'].get(uid)
+            override = operation.manual_calendar_overrides.get(uid)
+            if moved:
+                data = decode(moved['data'])
+                start, end = data.dtstart, data.dtend
+            elif override:
+                start, end = datetime.fromisoformat(override['start']), datetime.fromisoformat(override['end'])
+            elif uid.startswith(REMAINDER_PREFIX):
+                start, end = block.start, block.end
+            else:
+                continue
+            pinned_sources.add(source)
+            if end <= now or start >= horizon:
+                continue
+            start, end = start.astimezone(zone), end.astimezone(zone)
+            conflict = any(start < item.end and end > item.start for item in [*fixed, *campus])
+            pinned.append(replace(block, start=start, end=end, minutes=int((end - start).total_seconds() / 60),
+                                  manual_conflict=conflict))
+            fixed.append(FixedCommitment(id='retained:' + uid, title=block.title, start=start, end=end))
+
+        # A visible event is busy even if its title resembles a previous publication.
+        # The old journal never supplies a provider receipt in this path.
+        planning_start = now + timedelta(minutes=15)
+        candidate = planner.build_draft(effective, now=planning_start, fixed_commitments=fixed,
+                                        completed_source_event_ids=suppressed | pinned_sources)
+        candidate.omitted_preparations = deepcopy(operation.omitted_preparations)
+        candidate.blocks.extend(pinned)
+        assigned = (row for row in lessons if row['active'] and not row['completed']
+                    and row['homework_state'] == 'assigned' and row.get('due_at')
+                    and row.get('auto_preparation', True) and not row.get('attendance_opt_out'))
+        for lesson in sorted(assigned, key=lambda row: datetime.fromisoformat(row['due_at'])):
+            source = lesson.get('source_personal_id') or lesson['id']
+            if source in excluded | pinned_sources or datetime.fromisoformat(lesson['due_at']) > horizon:
+                continue
+            try:
+                blocks = plan_learning_preparations(SimpleNamespace(lessons=lambda: [lesson]), settings,
+                    planning_start, effective, fixed, existing_blocks=candidate.blocks)
+            except ValueError as error:
+                candidate.no_slot_reasons[source] = str(error)
+            else:
+                candidate.blocks.extend(blocks)
+        candidate.blocks = self.app.learning.enrich_blocks(candidate.blocks)
+        notice = ('План рассчитан по текущему расписанию и занятости в доступных календарях. '
+                  'Прежний календарь Google недоступен. Какие события успели записаться, проверить пока нельзя. '
+                  'Старый журнал сохранён. Для сверки и публикации восстанови доступ к прежнему календарю '
+                  'в подключённом Google-аккаунте и открой /update_schedule.')
+        response = self.app.plan_ui.render(candidate, selected, status=notice)
+        if notice not in response['text']:
+            # The normal renderer prioritizes unresolved preparation diagnostics.
+            response['text'] += '\n' + notice
+            self.app.plan_ui.view['summary'] = response['text']
+        return response
 
     def confirm_partial_checkpoint(self, pending):
         self._require_access(pending)
@@ -1938,6 +2039,9 @@ class PublishedPlanUpdates:
                 raise PlanConflict('Сначала опубликуй учебный план в Google Calendar.')
             return 'Материалы сохранены; Google обновится после первой публикации плана.'
         operation = operations[0]
+        if operation.published_plan.get('partial_checkpoint_review_required'):
+            raise PlanConflict('Сначала подтверди актуальный план через /update_schedule. '
+                               'После этого материалы синхронизируются с Google Calendar.')
         if homework_slot and (operation.projection_pending or operation.pending_plan_update):
             raise PlanConflict('Сначала заверши предыдущее обновление Google Calendar.')
         if operation.pending_plan_update and operation.pending_plan_update.get('kind') != 'learning':

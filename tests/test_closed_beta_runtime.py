@@ -260,6 +260,48 @@ def test_available_calendar_with_changed_source_uses_normal_update_path(tmp_path
     assert inspect_recovery(app, operation, [], [], signature, NOW) is None
 
 
+def test_hidden_but_readable_calendar_is_verified_by_saved_id(tmp_path):
+    from tests.test_published_plan_updates import crash_then_change_source
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    original = next(iter(app.operations.load_all().values()))
+    bound_id = original.published_plan['calendar_id']
+    before = list(calendar.writes)
+    calendar.list_visible_calendars = Mock(return_value=[{'id': 'external', 'summary': bound_id}])
+    calendar.calendar_is_accessible = Mock(side_effect=lambda key: key == bound_id)
+    calendar.list_events_in_calendar = Mock(wraps=calendar.list_events_in_calendar)
+    preview = app.handle_text('101', '/update_schedule')
+    assert preview['buttons'][0][0]['text'] == 'Сверить частичную запись'
+    assert 'Частичная запись сверена' in app.handle_callback('101', confirmation(preview))['text']
+    plan = app.handle_text('101', '/update_schedule')
+    assert 'Обновление плана' in plan['text'] and 'верни прежний календарь в список' in plan['text']
+    assert not plan['buttons'] and app.pending is None
+    assert {call.args[0] for call in calendar.list_events_in_calendar.call_args_list} == {'external', bound_id}
+    assert calendar.writes == before
+
+
+def test_inaccessible_binding_returns_a_dated_plan_and_preserves_journal(tmp_path):
+    from tests.test_published_plan_updates import crash_then_change_source
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    before = list(calendar.writes)
+    bound_id = operation.published_plan['calendar_id']
+    # The replacement has the same display name as the lost calendar.
+    calendar.list_visible_calendars = Mock(return_value=[{'id': 'another', 'summary': bound_id}])
+    calendar.calendar_is_accessible = Mock(return_value=False)
+    calendar.list_events_in_calendar = Mock(wraps=calendar.list_events_in_calendar)
+    for command in ('/update_schedule', '/weekly_preview'):
+        result = app.handle_text('101', command)
+        assert 'Старый журнал сохранён' in result['text'], result['text']
+        buttons = [button for row in result['buttons'] for button in row]
+        details = next(b for b in buttons if b['text'] == 'План по датам')
+        page = app.handle_callback('101', details['callback_data'])
+        assert 'ОС' in page['text'] and '–' in page['text']
+        assert app.pending is None and all('pilot:apply:' not in b['callback_data'] for b in buttons)
+    assert {c.args[0] for c in calendar.list_events_in_calendar.call_args_list} == {'another'}
+    assert app.operations.load(operation.id) == operation
+    assert calendar.writes == before
+
+
 def test_class_recovery_uncertain_calendar_create_resumes_without_duplicate(tmp_path):
     app, old_id, _ = _publish_class_only(tmp_path / 'tenant')
     _remove_calendar(app, old_id)

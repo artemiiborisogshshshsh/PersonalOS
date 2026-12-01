@@ -25,7 +25,7 @@ from services.attendance_preferences import AttendancePreferenceStore, SubjectAt
 from services.attendance_service import AttendanceRuleService
 from services.calendar.personal_event_sync_service import PersonalEventSyncService
 from services.calendar.projection_state import CalendarProjectionState
-from services.calendar_availability_service import CalendarAvailabilityService
+from services.calendar_availability_service import CalendarAvailabilityService, include_bound_calendar
 from services.draft_operation_store import DraftOperationStore
 from services.onboarding_service import OnboardingStep, OnboardingStore, TelegramOnboardingService
 from services.product_state import UserProductStateStore
@@ -510,11 +510,8 @@ class ClosedBetaApplication:
     def _connected(self):
         return self._connection_calendars() is not None
 
-    def _initialize_calendar(self):
-        return self.adapter.is_initialized or asyncio.run(self.adapter.initialize())
-
     def _connection_calendars(self):
-        if not self._initialize_calendar():
+        if not self.adapter.is_initialized and not asyncio.run(self.adapter.initialize()):
             return None
         # The pilot adapter authenticates without creating a calendar.
         calendars = self.adapter.list_visible_calendars()
@@ -1581,6 +1578,9 @@ class ClosedBetaApplication:
                 calendars = self._connection_calendars()
                 if calendars is None:
                     raise CalendarNotConnected()
+                if preview_calendars is not None and len(operations) == 1:
+                    calendars = include_bound_calendar(self.adapter, calendars,
+                                                       operations[0].published_plan.get('calendar_id'))
                 if preview_calendars is not None:
                     preview_calendars.extend(calendars)
                 availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
@@ -1626,6 +1626,39 @@ class ClosedBetaApplication:
         self.access.previewed()
         return response
 
+    def _interrupted_plan_preview(self, operation, *, background):
+        journal = operation.pending_plan_update
+        if journal.get('kind') or not journal.get('signature'):
+            return None
+        self.pending = None
+        # A local checkpoint can verify old writes even after a lesson disappeared.
+        # Resuming a publication still goes through the regular source guards.
+        settings, now, events, signature, _ = self._source_only_inputs(
+            allow_source_review=True, allow_replacement_review=True)
+        stale = not self.signature_matches(journal['signature'], signature)
+        if background:
+            return self.reply('Для сверки прерванной записи открой /update_schedule.') if stale else None
+
+        bound_id = operation.published_plan.get('calendar_id')
+        with preview_stage('calendar_availability'):
+            calendars = self._connection_calendars()
+            if calendars is None:
+                raise CalendarNotConnected()
+            with preview_stage('calendar_bound_probe'):
+                readable = include_bound_calendar(self.adapter, calendars, bound_id)
+            unavailable = bound_id and all(item.get('id') != bound_id for item in readable)
+            if unavailable:
+                busy = CalendarAvailabilityService(self.adapter, excluded_calendar_names=()).load(
+                    now, settings.profile.planning_horizon_end(now), calendars=calendars)
+        if unavailable:
+            preview_logger.info('Partial plan calendar unavailable listed=false attempted=%d applied=%d',
+                                len(journal.get('attempted', [])), len(journal.get('applied', {})))
+            with preview_stage('build_plan'):
+                return self.updates.preview_unavailable_calendar(operation, settings, now, events, busy)
+        if stale:
+            return self.updates.preview_partial_checkpoint(operation, signature, now)
+        return None
+
     def _preview_permitted(self, *, background=False):
         if self.onboarding.store.load().step != OnboardingStep.COMPLETE:
             return self.reply('Сначала заверши /start: Google Calendar, стиль общения, сон и дорогу.')
@@ -1634,21 +1667,10 @@ class ClosedBetaApplication:
             return self.updates.sync_learning(preview_only=True)
         preview_calendars = []
         try:
-            if self.updates and len(operations) == 1:
-                operation = operations[0]
-                journal = operation.pending_plan_update
-                if journal and not journal.get('kind') and journal.get('signature'):
-                    # A local checkpoint can verify the old writes even if a lesson
-                    # disappeared. A resumable update still needs the full source guards below.
-                    _, now, _, signature, _ = self._source_only_inputs(
-                        allow_source_review=True, allow_replacement_review=True)
-                    if not self.signature_matches(journal['signature'], signature):
-                        self.pending = None
-                        if background:
-                            return self.reply('Для сверки прерванной записи открой /update_schedule.')
-                        if not self._initialize_calendar():
-                            raise CalendarNotConnected()
-                        return self.updates.preview_partial_checkpoint(operation, signature, now)
+            if self.updates and len(operations) == 1 and operations[0].pending_plan_update:
+                partial = self._interrupted_plan_preview(operations[0], background=background)
+                if partial is not None:
+                    return partial
             settings, now, events, signature, busy = self._inputs(preview_calendars=preview_calendars)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():
@@ -1690,8 +1712,15 @@ class ClosedBetaApplication:
                         {'text': 'Восстановить календарь', 'callback_data': f'pilot:apply:{token}'},
                         {'text': 'Отмена', 'callback_data': 'pilot:cancel'},
                     ]])
-            return self.updates.preview(operation, settings, now, events, signature, busy,
-                                        visible_calendars=preview_calendars)
+            response = self.updates.preview(operation, settings, now, events, signature, busy,
+                                            visible_calendars=preview_calendars)
+            bound = operation.published_plan.get('calendar_id')
+            if (self.pending and self.pending[2] == 'plan-update'
+                    and not any(item.get('id') == bound for item in self._last_calendar_list)):
+                self.pending = None
+                return self.reply(response['text'] + '\nДля публикации верни прежний календарь в список '
+                                  'Google Calendar и снова открой /update_schedule.')
+            return response
         if operation and operation.content_hash != signature:
             if self.updates and operation.projection_pending:
                 return self.reply('Источник, настройки или горизонт изменились при незавершённой публикации. '

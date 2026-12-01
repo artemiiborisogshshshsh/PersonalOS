@@ -1,5 +1,7 @@
 """Versioned publication updates, temporary state and synthetic providers only."""
 from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
 from functools import partial
 from types import SimpleNamespace
 
@@ -302,6 +304,69 @@ def crash_then_change_source(tmp_path):
     content['ics'] = content['ics'].replace(b'040000Z', b'050000Z').replace(b'053000Z', b'063000Z')
     restarted = factory(tmp_path, '101', calendar)
     return restarted, calendar, content
+
+
+def test_unavailable_calendar_recalculates_dates_and_free_time_without_receipts(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from services.calendar_availability_service import CalendarBusyEvent
+
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    saved = deepcopy(DraftOperationStore._serialize(operation))
+    writes = list(calendar.writes)
+    settings, now, events, _, _ = app._source_only_inputs(allow_source_review=True, allow_replacement_review=True)
+    calendar.read_failure = True
+    render = Mock(wraps=app.plan_ui.render)
+    monkeypatch.setattr(app.plan_ui, 'render', render)
+    app.updates.preview_unavailable_calendar(operation, settings, now, events, [])
+    initial, = render.call_args.args[0].blocks
+    busy = CalendarBusyEvent('distinct-id', 'Personal University Schedule', initial.id,
+                             'Личное дело', initial.start, initial.end)
+    response = app.updates.preview_unavailable_calendar(operation, settings, now, events, [busy])
+    updated, = render.call_args.args[0].blocks
+    assert updated.end <= busy.start or updated.start >= busy.end
+    assert 'Пары: 1 · Подготовки: 1' in response['text']
+    assert 'Какие события успели записаться, проверить пока нельзя' in response['text']
+    callback = next(button['callback_data'] for row in response['buttons'] for button in row
+                    if button['text'] == 'План по датам')
+    details = app.handle_callback('101', callback)['text']
+    assert '24.09.2026' in details and '12:00–13:30' in details and 'Подготовка' in details
+    assert 'pilot:apply:' not in str(response['buttons']) and app.pending is None
+    assert saved['pending_plan_update'] and DraftOperationStore._serialize(app.operations.load(operation.id)) == saved
+    assert calendar.writes == writes
+
+
+def test_unavailable_calendar_keeps_individual_moves_deletions_and_attendance(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from models import PersonalEventState
+
+    app, _, _, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    settings, now, (event,), _, _ = app._source_only_inputs()
+    rows = operation.published_plan['rows']
+    block, = operation.blocks
+    decisions = operation.published_plan.setdefault('manual_resolutions', {})
+    for uid, start, end in [(event.id, event.start_time, event.end_time), (block.id, block.start, block.end)]:
+        row = deepcopy(rows[uid])
+        row['data'].update(dtstart=(start + timedelta(hours=2)).isoformat(), dtend=(end + timedelta(hours=2)).isoformat())
+        decisions[uid] = {'kind': 'moved', 'row': row}
+    decisions['archived'] = {'kind': 'deleted'}
+    extras = [replace(event, id='archived'), replace(event, id='cancelled', state=PersonalEventState.CANCELLED),
+              replace(event, id='uncertain', state=PersonalEventState.POSSIBLY_CANCELLED),
+              replace(event, id='missing', state=PersonalEventState.NEEDS_REVIEW),
+              replace(event, id='skipped', metadata={**event.metadata, 'attendance_choice': False})]
+    render = Mock(wraps=app.plan_ui.render)
+    monkeypatch.setattr(app.plan_ui, 'render', render)
+    app.updates.preview_unavailable_calendar(operation, settings, now, [event, *extras], [])
+    candidate, selected = render.call_args.args
+    moved_class, = selected
+    moved_prep, = candidate.blocks
+    assert (moved_class.id, moved_class.start_time) == (event.id, event.start_time + timedelta(hours=2))
+    assert (moved_prep.id, moved_prep.start) == (block.id, block.start + timedelta(hours=2))
+    decisions[block.id] = {'kind': 'deleted'}
+    operation.blocks.clear()
+    app.updates.preview_unavailable_calendar(operation, settings, now, [event, *extras], [])
+    assert not render.call_args.args[0].blocks
 
 
 def test_changed_source_after_partial_write_keeps_journal_until_explicit_checkpoint(tmp_path):

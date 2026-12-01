@@ -8,7 +8,7 @@ import json
 import datetime
 import math
 from typing import List, Dict, Any, Optional
-from google.auth.transport.requests import Request
+from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 import google_auth_httplib2
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -31,6 +31,10 @@ class CalendarReadUnavailable(RuntimeError):
         super().__init__('Calendar event collection is unavailable')
         self.status = status
         self.calendar_unavailable = True
+
+
+class CalendarCreationRejected(HttpError):
+    """Google explicitly rejected the insert; the journal can allow another user attempt."""
 
 
 class CalendarReadRequest(HttpRequest):
@@ -304,6 +308,71 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if getattr(error.resp, 'status', None) == 404:
                 return False
             raise
+
+    def calendar_is_empty_for_preview(self, calendar_id: str) -> bool:
+        """Prove the full collection, including tombstones, is empty for this preview."""
+        page = self.service.events().list(
+            calendarId=calendar_id, maxResults=1, showDeleted=True, fields='kind,nextPageToken,items(id)',
+        ).execute()
+        return (isinstance(page, dict) and page.get('kind') == 'calendar#events'
+                and 'nextPageToken' not in page and page.get('items', []) == [])
+
+    def create_replacement_calendar(self, name: str, marker: str, *, allow_create: bool, before_create=None) -> str:
+        """Recover this operation's secondary calendar, or spend its journaled creation attempt."""
+        if not isinstance(marker, str) or not marker.strip():
+            raise ValueError('A calendar recovery marker is required')
+        description = f'PersonalOS plan recovery: {marker}'
+        found = None
+        page_token = None
+        while True:
+            page = self.service.calendarList().list(
+                pageToken=page_token, showHidden=True, maxResults=250,
+                fields='nextPageToken,items(id,description,accessRole,primary)',
+            ).execute()
+            for item in page.get('items', []):
+                if item.get('description') != description:
+                    continue
+                identifier = item.get('id')
+                if (item.get('accessRole') != 'owner' or item.get('primary')
+                        or not isinstance(identifier, str) or not identifier.strip()
+                        or (found is not None and identifier != found)):
+                    raise RuntimeError('The marked calendar is ambiguous or not an owned secondary calendar')
+                found = identifier
+            page_token = page.get('nextPageToken')
+            if not page_token:
+                break
+        if found is not None:
+            return found
+        if not allow_create:
+            raise RuntimeError('Calendar creation outcome is unknown; no marked calendar found')
+
+        request = self.service.calendars().insert(body={
+            'summary': name, 'description': description, 'timeZone': 'UTC',
+        })
+        if before_create is not None:
+            before_create()
+        try:
+            created = self._insert_replacement_once(request)
+        except HttpError as error:
+            if error.resp.status in {400, 401, 403, 429}:
+                raise CalendarCreationRejected(error.resp, error.content, uri=error.uri) from error
+            raise
+        identifier = created.get('id')
+        if not isinstance(identifier, str) or not identifier.strip() or created.get('description') != description:
+            raise RuntimeError('Marked calendar creation was not confirmed')
+        return identifier
+
+    def _insert_replacement_once(self, request):
+        if isinstance(request, HttpRequest) and isinstance(request.http, google_auth_httplib2.AuthorizedHttp):
+            # httplib2 can resend a POST on a stale connection, even with num_retries=0.
+            # This calendar has no client-assigned ID; a lost response must go back to lookup.
+            with AuthorizedSession(request.http.credentials, max_refresh_attempts=0) as session:
+                response = session.post(request.uri, data=request.body, headers=request.headers,
+                                        timeout=self.http_timeout_seconds, allow_redirects=False)
+                if not 200 <= response.status_code < 300:
+                    raise HttpError(httplib2.Response({'status': str(response.status_code)}), response.content)
+                return response.json()
+        return request.execute(num_retries=0)
 
     def replacement_calendar(self, old_id: str, name: str, *, allow_create: bool, before_create=None) -> str:
         """Resolve a missing app calendar without a first-page/name ambiguity."""

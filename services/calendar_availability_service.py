@@ -17,13 +17,15 @@ DEFAULT_EXCLUDED_CALENDARS = {
 }
 
 
-def include_bound_calendar(adapter, calendars, calendar_id):
+def calendars_with_binding(adapter, calendars, calendar_id):
     """A previously published calendar can still be readable after it leaves CalendarList."""
     if calendar_id and all(item.get('id') != calendar_id for item in calendars):
         probe = getattr(adapter, 'calendar_is_accessible', None)
-        if callable(probe) and probe(calendar_id) is True:
-            return [*calendars, {'id': calendar_id}]
-    return calendars
+        accessible = probe(calendar_id) if callable(probe) else None
+        if accessible is True:
+            return [*calendars, {'id': calendar_id}], True
+        return calendars, accessible
+    return calendars, True if calendar_id else None
 
 
 @dataclass(frozen=True)

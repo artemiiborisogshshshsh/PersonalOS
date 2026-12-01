@@ -302,6 +302,37 @@ def test_inaccessible_binding_returns_a_dated_plan_and_preserves_journal(tmp_pat
     assert calendar.writes == before
 
 
+def test_create_missing_calendar_from_dated_preview_checks_empty_collection_once(tmp_path):
+    from tests.test_published_plan_updates import setup
+    app, calendar, _, _ = setup(tmp_path)
+    old = next(iter(app.operations.load_all().values())).published_plan['calendar_id']
+    del calendar.calendars[old]
+    before = list(calendar.writes)
+
+    def create(name, marker, *, allow_create, before_create):
+        assert allow_create and marker
+        before_create()
+        calendar.calendars['new-calendar'] = name
+        return 'new-calendar'
+
+    calendar.create_replacement_calendar = Mock(side_effect=create)
+    result = app.handle_text('101', '/update_schedule')
+    def action(card, title):
+        return next(button['callback_data'] for row in card['buttons'] for button in row if button['text'] == title)
+
+    page = app.handle_callback('101', action(result, 'План по датам'))
+    summary = app.handle_callback('101', action(page, 'К сводке'))
+    assert 'Новый календарь готов' in app.handle_callback('101', action(summary, 'Создать новый календарь'))['text']
+    calendar.create_replacement_calendar.assert_called_once()
+    calendar.calendar_is_empty_for_preview = Mock(return_value=True)
+    calendar.get_preview_event_pairs = Mock(side_effect=lambda cal, ids, **kwargs: {} if not ids else pytest.fail())
+    plan = app.handle_text('101', '/weekly_preview')
+    assert action(plan, 'Подтвердить запись') and action(plan, 'План по датам')
+    calendar.calendar_is_empty_for_preview.assert_called_once_with('new-calendar')
+    assert calendar.writes == before
+    assert all(cal != 'new-calendar' for cal, _ in calendar.remote)
+
+
 def test_class_recovery_uncertain_calendar_create_resumes_without_duplicate(tmp_path):
     app, old_id, _ = _publish_class_only(tmp_path / 'tenant')
     _remove_calendar(app, old_id)

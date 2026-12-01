@@ -1,5 +1,8 @@
 """Versioned publication updates, temporary state and synthetic providers only."""
 from copy import deepcopy
+from dataclasses import replace
+from datetime import timedelta
+import json
 from functools import partial
 from types import SimpleNamespace
 
@@ -302,6 +305,246 @@ def crash_then_change_source(tmp_path):
     content['ics'] = content['ics'].replace(b'040000Z', b'050000Z').replace(b'053000Z', b'063000Z')
     restarted = factory(tmp_path, '101', calendar)
     return restarted, calendar, content
+
+
+def test_unavailable_calendar_recalculates_dates_and_free_time_without_receipts(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from services.calendar_availability_service import CalendarBusyEvent
+
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    saved = deepcopy(DraftOperationStore._serialize(operation))
+    writes = list(calendar.writes)
+    settings, now, events, _, _ = app._source_only_inputs(allow_source_review=True, allow_replacement_review=True)
+    calendar.read_failure = True
+    render = Mock(wraps=app.plan_ui.render)
+    monkeypatch.setattr(app.plan_ui, 'render', render)
+    app.updates.preview_unavailable_calendar(operation, settings, now, events, [])
+    initial, = render.call_args.args[0].blocks
+    busy = CalendarBusyEvent('distinct-id', 'Personal University Schedule', initial.id,
+                             'Личное дело', initial.start, initial.end)
+    response = app.updates.preview_unavailable_calendar(operation, settings, now, events, [busy])
+    updated, = render.call_args.args[0].blocks
+    assert updated.end <= busy.start or updated.start >= busy.end
+    assert 'Пары: 1 · Подготовки: 1' in response['text']
+    assert 'Какие события успели записаться, проверить пока нельзя' in response['text']
+    callback = next(button['callback_data'] for row in response['buttons'] for button in row
+                    if button['text'] == 'План по датам')
+    details = app.handle_callback('101', callback)['text']
+    assert '24.09.2026' in details and '12:00–13:30' in details and 'Подготовка' in details
+    assert 'pilot:apply:' not in str(response['buttons']) and app.pending is None
+    assert saved['pending_plan_update'] and DraftOperationStore._serialize(app.operations.load(operation.id)) == saved
+    assert calendar.writes == writes
+
+
+def test_unavailable_calendar_keeps_individual_moves_deletions_and_attendance(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from models import PersonalEventState
+
+    app, _, _, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    settings, now, (event,), _, _ = app._source_only_inputs()
+    rows = operation.published_plan['rows']
+    block, = operation.blocks
+    decisions = operation.published_plan.setdefault('manual_resolutions', {})
+    for uid, start, end in [(event.id, event.start_time, event.end_time), (block.id, block.start, block.end)]:
+        row = deepcopy(rows[uid])
+        row['data'].update(dtstart=(start + timedelta(hours=2)).isoformat(), dtend=(end + timedelta(hours=2)).isoformat())
+        decisions[uid] = {'kind': 'moved', 'row': row}
+    decisions['archived'] = {'kind': 'deleted'}
+    extras = [replace(event, id='archived'), replace(event, id='cancelled', state=PersonalEventState.CANCELLED),
+              replace(event, id='uncertain', state=PersonalEventState.POSSIBLY_CANCELLED),
+              replace(event, id='missing', state=PersonalEventState.NEEDS_REVIEW),
+              replace(event, id='skipped', metadata={**event.metadata, 'attendance_choice': False})]
+    render = Mock(wraps=app.plan_ui.render)
+    monkeypatch.setattr(app.plan_ui, 'render', render)
+    app.updates.preview_unavailable_calendar(operation, settings, now, [event, *extras], [])
+    candidate, selected = render.call_args.args
+    moved_class, = selected
+    moved_prep, = candidate.blocks
+    assert (moved_class.id, moved_class.start_time) == (event.id, event.start_time + timedelta(hours=2))
+    assert (moved_prep.id, moved_prep.start) == (block.id, block.start + timedelta(hours=2))
+    decisions[block.id] = {'kind': 'deleted'}
+    operation.blocks.clear()
+    app.updates.preview_unavailable_calendar(operation, settings, now, [event, *extras], [])
+    assert not render.call_args.args[0].blocks
+
+
+def replacement_proposal(app, calendar):
+    operation = next(iter(app.operations.load_all().values()))
+    settings, now, events, signature, _ = app._source_only_inputs(allow_source_review=True, allow_replacement_review=True)
+    card = app.updates.preview_unavailable_calendar(operation, settings, now, events, [], signature=signature)
+    assert card['buttons'][0][0]['text'] == 'Создать новый календарь'
+    return app.pending
+
+
+def test_calendar_replacement_archives_partial_operation_and_publishes_only_after_second_consent(tmp_path):
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    old = operation.published_plan['calendar_id']
+    del calendar.calendars[old]
+    calendar.calendars['lookalike'] = 'Personal University Schedule'
+    app.classes.projection_state.put('unrelated', calendar_id='another', event_id='personal')
+    saved = DraftOperationStore._serialize(operation)
+    prior = deepcopy(app.classes.projection_state.rows)
+    original_events = deepcopy(calendar.remote)
+    posts = []
+    def create(name, marker, *, allow_create, before_create):
+        assert allow_create and not posts
+        before_create()
+        posts.append(marker)
+        calendar.calendars['fresh-id'] = name
+        return 'fresh-id'
+    calendar.create_replacement_calendar = create
+    proposal = replacement_proposal(app, calendar)
+    assert 'Новый календарь готов' in app.updates.confirm_calendar_replacement(proposal)['text']
+    current = app.operations.load(operation.id)
+    archive = json.loads((app.directory / 'calendar-replacements.json').read_text())
+    record, = archive['records'].values()
+    assert record['operation_before'] == saved and record['projections_before'] == prior
+    assert record['marker'] == posts[0] and record['new_id'] == 'fresh-id'
+    assert saved['pending_plan_update']['attempted'] and not current.pending_plan_update
+    assert current.published_plan['calendar_id'] == 'fresh-id' and not current.published_plan['rows']
+    assert app.classes.projection_state.rows == {'unrelated': prior['unrelated']}
+    assert calendar.remote == original_events
+    assert 'изменились' in app.updates.confirm_calendar_replacement(proposal)['text']
+    preview = app.handle_text('101', '/weekly_preview')
+    assert 'Пары: 1 · Подготовки: 1' in preview['text'], preview
+    assert calendar.remote == original_events
+    response = app.handle_callback('101', confirmation(preview))
+    assert 'обновлён и проверен' in response['text'], response
+    assert len([1 for key in calendar.remote if key[0] == 'fresh-id']) == 2
+    assert all(calendar.remote[key] == value for key, value in original_events.items())
+    assert 'replacement_needs_publication' not in app.operations.load(operation.id).published_plan
+
+
+@pytest.mark.parametrize('changed', ['source', 'journal', 'projections', 'old-returned', 'forbidden'])
+def test_calendar_replacement_refuses_stale_or_unproven_absence(tmp_path, changed):
+    app, calendar, content = crash_then_change_source(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    old = operation.published_plan['calendar_id']
+    del calendar.calendars[old]
+    calendar.create_replacement_calendar = lambda *a, **k: pytest.fail('unexpected creation')
+    proposal = replacement_proposal(app, calendar)
+    if changed == 'source':
+        move(content)
+    elif changed == 'journal':
+        operation.pending_plan_update['attempted'].clear()
+        app.operations.save(operation)
+    elif changed == 'projections':
+        app.classes.projection_state.put('extra', calendar_id='different')
+    elif changed == 'old-returned':
+        calendar.calendars[old] = 'Renamed'
+    else:
+        calendar.read_failure = True
+    result = app.updates.confirm_calendar_replacement(proposal)
+    assert 'Новый календарь готов' not in result['text'] and 'не записаны' in result['text']
+    assert not (app.directory / 'calendar-replacements.json').exists()
+
+
+def test_replacement_recovers_ambiguous_calendar_creation_without_second_insert(tmp_path):
+    app, calendar, _, factory = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    del calendar.calendars[operation.published_plan['calendar_id']]
+    markers = []
+    def create(name, marker, *, allow_create, before_create):
+        if not markers:
+            assert allow_create
+            before_create()
+            markers.append(marker)
+            calendar.calendars['new'] = name
+            raise ProcessCrash()
+        assert markers == [marker] and not allow_create
+        return 'new'
+    calendar.create_replacement_calendar = create
+    with pytest.raises(ProcessCrash):
+        app.updates.confirm_calendar_replacement(replacement_proposal(app, calendar))
+    restarted = factory(tmp_path, '101', calendar)
+    assert 'Новый календарь готов' in restarted.updates.confirm_calendar_replacement(replacement_proposal(restarted, calendar))['text']
+    assert all(cal != 'new' for cal, _ in calendar.remote)
+
+
+def test_replacement_allows_new_confirmation_only_after_definitive_insert_rejection(tmp_path):
+    from adapters.google_calendar_adapter import CalendarCreationRejected
+    from httplib2 import Response
+
+    app, calendar, _, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    del calendar.calendars[operation.published_plan['calendar_id']]
+    attempts = []
+    def create(name, marker, *, allow_create, before_create):
+        assert allow_create
+        before_create()
+        attempts.append(marker)
+        if len(attempts) == 1:
+            raise CalendarCreationRejected(Response({'status': '403'}), b'{}')
+        calendar.calendars['new'] = name
+        return 'new'
+    calendar.create_replacement_calendar = create
+    first = app.updates.confirm_calendar_replacement(replacement_proposal(app, calendar))
+    assert 'Google отклонил' in first['text'] and len(attempts) == 1
+    ledger = json.loads((app.directory / 'calendar-replacements.json').read_text())
+    assert next(iter(ledger['records'].values()))['creation_requested'] is False
+    second = app.updates.confirm_calendar_replacement(replacement_proposal(app, calendar))
+    assert 'Новый календарь готов' in second['text'] and attempts == [attempts[0]] * 2
+    assert all(cal != 'new' for cal, _ in calendar.remote)
+
+
+@pytest.mark.parametrize('prep_choice', ['moved', 'deleted', 'orphan'])
+def test_replacement_keeps_personal_decisions_after_further_schedule_updates(tmp_path, prep_choice):
+    app, calendar, content, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    old = operation.published_plan['calendar_id']
+    prep, = operation.blocks
+    source, = app._source_only_inputs()[2]
+    base = operation.published_plan
+    decisions = base.setdefault('manual_resolutions', {})
+    start, end = source.start_time + timedelta(hours=3), source.end_time + timedelta(hours=3)
+    cls = deepcopy(base['rows'][source.id])
+    cls['data'].update(dtstart=start.isoformat(), dtend=end.isoformat())
+    decisions[source.id] = {'kind': 'moved', 'row': cls, 'source_identity': {'uid': source.university_event_uid,
+        'start': source.start_time.isoformat(), 'end': source.end_time.isoformat()}}
+    if prep_choice == 'moved':
+        row = deepcopy(base['rows'][prep.id])
+        row['data'].update(dtstart=(prep.start + timedelta(minutes=30)).isoformat(), dtend=(prep.end + timedelta(minutes=30)).isoformat())
+        decisions[prep.id] = {'kind': 'moved', 'row': row}
+    elif prep_choice == 'deleted':
+        decisions[prep.id] = {'kind': 'deleted', 'observed': {'by_id': None, 'by_uid': None}}
+    else:
+        decisions['prep:irreversible-hash'] = {'kind': 'deleted', 'observed': {'by_id': None, 'by_uid': None}}
+    app.operations.save(operation)
+    old_remote = deepcopy(calendar.remote)
+    del calendar.calendars[old]
+    def create(name, marker, *, allow_create, before_create):
+        before_create()
+        calendar.calendars['fresh'] = name
+        return 'fresh'
+    calendar.create_replacement_calendar = create
+    assert 'Новый календарь готов' in app.updates.confirm_calendar_replacement(replacement_proposal(app, calendar))['text']
+    preview = app.handle_text('101', '/update_schedule')
+    assert 'План по датам' in str(preview['buttons']), preview
+    assert '13:00' in str(app.plan_ui.view['details'])
+    assert ('отложены до сверки' in preview['text']) == (prep_choice == 'orphan')
+    assert 'обновлён и проверен' in app.handle_callback('101', confirmation(preview))['text']
+    published = app.operations.load(operation.id)
+    moved = published.published_plan['manual_resolutions'][source.id]
+    assert moved['row']['event_id'] != cls['event_id'] and moved['source_identity'] == decisions[source.id]['source_identity']
+    if prep_choice == 'moved':
+        assert published.published_plan['manual_resolutions'][prep.id]['row']['data']['dtstart'] == row['data']['dtstart']
+    else:
+        assert not published.blocks
+    new_class = ICS.split(b'BEGIN:VEVENT')[1].split(b'END:VEVENT')[0].replace(b'pilot-lecture', b'new-class').replace(b'20260924', b'20260926')
+    content['ics'] = ICS.replace(b'END:VCALENDAR', b'BEGIN:VEVENT' + new_class + b'END:VEVENT\r\nEND:VCALENDAR')
+    more = app.handle_text('101', '/update_schedule')
+    assert 'обновлён и проверен' in app.handle_callback('101', confirmation(more))['text'], more
+    updated = app.operations.load(operation.id)
+    kept = [block for block in updated.blocks if block.source_event_id == source.id]
+    if prep_choice == 'moved':
+        assert len(kept) == 1 and kept[0].start == prep.start + timedelta(minutes=30)
+    else:
+        assert not kept
+    assert any(block.source_event_id != source.id for block in updated.blocks)
+    assert all(calendar.remote[key] == value for key, value in old_remote.items())
 
 
 def test_changed_source_after_partial_write_keeps_journal_until_explicit_checkpoint(tmp_path):

@@ -36,6 +36,42 @@ def queue_notice(app, text):
     app.learning._save(state)
 
 
+def test_learning_queue_waits_for_manual_plan_approval_after_partial_checkpoint(tmp_path, monkeypatch):
+    from tests.test_closed_beta_runtime import confirmation
+
+    app, calendar, content, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    operation.published_plan['partial_checkpoint_review_required'] = True
+    app.operations.save(operation)
+    app.learning.refresh()
+    lesson = app.learning.store.lessons()[0]
+    app.learning.store.add_material(lesson['id'], 'Отложенный конспект', kind='note')
+    state = app.learning._state()
+    state['sync_pending'] = True
+    app.learning._save(state)
+    before = list(calendar.writes)
+    revision = app.learning.store.calendar_revision()
+    sync = Mock(wraps=app.sync_learning)
+    connected = Mock(wraps=app._connected)
+    monkeypatch.setattr(app, 'sync_learning', sync)
+    monkeypatch.setattr(app, '_connected', connected)
+    set_hours(app, 12)
+
+    tick_at(app, NOW, sender())
+
+    assert sync.call_count == 2
+    connected.assert_not_called()
+    assert calendar.writes == before and app.operations.load(operation.id) == operation
+    assert app.learning._state()['sync_pending'] and app.learning.store.has_pending_calendar_sync()
+    assert app.learning.store.calendar_revision() == revision
+    move(content)
+    button = confirmation(app.handle_text('101', '/update_schedule'))
+    assert 'обновлён и проверен' in app.handle_callback('101', button)['text']
+    tick_at(app, NOW, sender())
+    assert not app.learning._state()['sync_pending']
+    assert not app.learning.store.has_pending_calendar_sync()
+
+
 def test_source_updates_during_sleep_and_notice_delivers_after_restart(tmp_path):
     app, calendar, content, factory = setup(tmp_path)
     move(content)

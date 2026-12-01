@@ -28,6 +28,7 @@ EXPORTABLE_STATE_FILES = frozenset({
     'work_planning_state.json',
     'university_calendar_projection.json',
     'class-calendar-recovery.json',
+    'calendar-replacements.json',
     'update_all.json',
     'university_reconciliation.json',
     'natural_commands.json',

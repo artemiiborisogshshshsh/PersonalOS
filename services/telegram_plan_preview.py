@@ -159,6 +159,9 @@ class TelegramPlanPreview:
                 buttons.append(nav)
             buttons.append([button('К сводке', f'planui:{token}:summary:0')])
         else:
+            pending = getattr(self.app, 'pending', None)
+            if pending and pending[2] == 'replace-missing-calendar' and view.get('replacement') == pending[0]:
+                buttons.append([button('Создать новый календарь', 'pilot:apply:' + pending[0])])
             if view['details']:
                 buttons.append([button('План по датам', f'planui:{token}:details:0')])
             if view['issues']:

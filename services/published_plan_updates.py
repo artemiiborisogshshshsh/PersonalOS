@@ -21,7 +21,7 @@ from services.attendance_preferences import AttendancePreferenceStore
 from services.adaptive_preparation_service import AdaptivePreparationService, CalendarRoute, DraftOperation
 from services.calendar_availability_service import CalendarAvailabilityService, calendars_with_binding
 from services.draft_operation_store import DraftOperationStore
-from services.learning_lifecycle import REMAINDER_PREFIX, plan_learning_preparations
+from services.learning_lifecycle import REMAINDER_PREFIX, default_lesson_deadlines, plan_learning_preparations
 from services.weekly_plan_service import FixedCommitment
 from services.user_facing_errors import provider_hint
 
@@ -705,7 +705,7 @@ class PublishedPlanUpdates:
         """Use effective lesson times for default deadlines, including manual moves."""
         if not hasattr(self.app, 'learning'):
             return []
-        lessons = deepcopy(self.app.learning.store.lessons())
+        lessons = self.app.learning.store.lessons()
         effective = {event.id: event for event in events}
         decisions = base.get('manual_resolutions', {})
         for lesson in lessons:
@@ -718,14 +718,8 @@ class PublishedPlanUpdates:
             if key in effective:
                 event = effective[key]
                 lesson.update(start=event.start_time.isoformat(), end=event.end_time.isoformat())
-        for lesson in lessons:
-            if lesson['due_explicit']:
-                continue
-            following = [row for row in lessons if row['active'] and not row.get('attendance_opt_out')
-                         and row['course'].casefold() == lesson['course'].casefold()
-                         and row['event_type'] == lesson['event_type']
-                         and datetime.fromisoformat(row['start']) > datetime.fromisoformat(lesson['start'])]
-            lesson['due_at'] = min(following, key=lambda row: datetime.fromisoformat(row['start']))['start'] if following else None
+        for lesson, deadline in default_lesson_deadlines(lessons):
+            lesson['due_at'] = deadline
         return lessons
 
     @staticmethod

@@ -52,13 +52,15 @@ def measure_preview(update):
             # Hosting log viewers truncate long lines. Keep user-facing latency
             # and its principal stages ahead of individual provider requests.
             summary_stages = ('calendar_availability', 'build_plan', 'calendar_plan_check', 'source_fetch')
+            cache = ('miss' if 'tpu_fetch_wait' in timings else 'hit' if 'tpu_cache_hit' in timings
+                     else 'joined' if 'tpu_cache_wait' in timings else 'none')
             ordered = [name for name in summary_stages if name in timings]
             ordered.extend(name for name in timings if name not in summary_stages)
             metrics = ' '.join(f'{stage}_ms={round(timings[stage] * 1000)} {stage}_count={counts[stage]}'
                                for stage in ordered)
-        logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d %s',
+        logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d tpu_cache=%s %s',
                     command, delay, round((monotonic() - started) * 1000),
-                    metrics)
+                    cache, metrics)
 
 
 @contextmanager

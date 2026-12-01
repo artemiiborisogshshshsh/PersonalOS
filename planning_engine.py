@@ -1424,6 +1424,8 @@ class PlanningEngine:
             granularity_minutes
         )
 
+        bounded = (type(self).evaluate_item_slot is PlanningEngine.evaluate_item_slot
+                   and self.constraints and type(self.constraints[0]) is TimeWindowConstraint)
         if preserve_item_order:
             sorted_items = items
         else:
@@ -1447,7 +1449,12 @@ class PlanningEngine:
 
             with _scan_occupied_slots(schedule):
                 # Try each possible starting slot
-                for start_slot_idx in range(len(all_slots) - slots_needed + 1):
+                first, stop = 0, len(all_slots) - slots_needed + 1
+                if bounded and item.earliest_start:
+                    first = bisect_left(all_slots, item.earliest_start, key=attrgetter('start'))
+                if bounded and item.latest_end:
+                    stop = bisect_right(all_slots, item.latest_end, key=attrgetter('end')) - slots_needed + 1
+                for start_slot_idx in range(first, stop):
                     # Check if we have enough consecutive free slots starting from start_slot_idx
                     free_slots = True
                     for i in range(slots_needed):

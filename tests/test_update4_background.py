@@ -231,17 +231,21 @@ def test_stable_conflict_completes_current_slot(tmp_path):
     assert calendar.writes == writes
 
 
-def test_wrapped_calendar_probe_failure_keeps_slot_due(tmp_path):
+def test_unlisted_calendar_probe_failure_keeps_slot_due(tmp_path, monkeypatch):
     app, calendar, _, _ = setup(tmp_path)
     set_hours(app, 12)
     calendar.calendar_is_accessible = Mock(side_effect=TimeoutError)
     current = NOW.replace(hour=12)
     send = sender()
-    tick_at(app, current, send)
+    # A saved calendar missing from the availability read still needs its own probe.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(calendar, 'list_visible_calendars', lambda: [])
+        tick_at(app, current, send)
     assert RuntimeSchedule(app.directory / 'runtime_schedule.json', (12,)).due_hours(current) == [12]
     assert app.learning._state()['source_update_incidents'][0]['diagnostic'] == 'TimeoutError'
-    calendar.calendar_is_accessible = Mock(return_value=True)
+    assert calendar.calendar_is_accessible.call_count == 1
     tick_at(app, current + timedelta(minutes=5), send)
+    assert calendar.calendar_is_accessible.call_count == 1
     assert RuntimeSchedule(app.directory / 'runtime_schedule.json', (12,)).due_hours(current) == []
 
 

@@ -332,34 +332,15 @@ class PublishedPlanUpdates:
             raise PlanConflict('Решение об удалении без исходной строки неоднозначно; нужен оператор.')
         return observed
 
-    def reconcile_archived_deletion(self, reference):
-        self._require_access()
-        if not re.fullmatch(r'[0-9a-fA-F]{12}', reference):
-            raise PlanConflict('После /review_calendar archive укажи код архивной записи из 12 символов.')
-        operations = list(self.app.operations.load_all().values())
-        if len(operations) != 1 or operations[0].status != 'confirmed' or not operations[0].published_plan:
-            raise PlanConflict('Для сверки нужен один проверенный опубликованный план.')
-        operation = operations[0]
-        if operation.pending_plan_update or operation.projection_pending or operation.pending_calendar_writes:
-            raise PlanConflict('Сначала заверши начатое обновление или удаление плана.')
-        base = operation.published_plan
-        decisions = base.get('manual_resolutions', {})
-        matches = [uid for uid in decisions if digest(uid)[:12] == reference.lower()]
-        if len(matches) != 1:
-            raise PlanConflict('По этому коду не удалось однозначно найти архивную отметку об удалении.')
-        uid = matches[0]
-        decision = decisions[uid]
-        if uid in base['rows'] or not isinstance(decision, dict) or decision.get('kind') != 'deleted':
-            raise PlanConflict('По этому коду нет принятой архивной отметки об удалении.')
-        observed = self._archived_deletion_observations(decision)
+    @staticmethod
+    def _archived_event_id(observed):
         saved = [item for item in observed.values() if item is not None]
         ids = {item['id'] for item in saved}
         if len(ids) != 1 or not all(item['id'].strip() and item['etag'].strip() for item in saved):
             raise PlanConflict('В архиве нет однозначной версии удалённого события; нужен оператор.')
-        event_id = ids.pop()
-        calendar = base['calendar_id']
-        if not self.app._connected() or calendar not in {item['id'] for item in self.app._last_calendar_list}:
-            raise PlanConflict('Опубликованный календарь недоступен.')
+        return ids.pop()
+
+    def _stable_archived_observations(self, calendar, uid, event_id, observed):
         adapter = self.app.adapter
         read_pairs = getattr(adapter, 'get_event_pairs', None)
 
@@ -386,8 +367,34 @@ class PublishedPlanUpdates:
         first = read_observations()
         if first != read_observations():
             raise PlanConflict('Отметка Calendar изменилась во время проверки; повтори сверку позже.')
-        refreshed = {route: {**item, 'etag': first[route]['etag']} if item is not None else None
+        return {route: {**item, 'etag': first[route]['etag']} if item is not None else None
                      for route, item in observed.items()}
+
+    def reconcile_archived_deletion(self, reference):
+        self._require_access()
+        if not re.fullmatch(r'[0-9a-fA-F]{12}', reference):
+            raise PlanConflict('После /review_calendar archive укажи код архивной записи из 12 символов.')
+        operations = list(self.app.operations.load_all().values())
+        if len(operations) != 1 or operations[0].status != 'confirmed' or not operations[0].published_plan:
+            raise PlanConflict('Для сверки нужен один проверенный опубликованный план.')
+        operation = operations[0]
+        if operation.pending_plan_update or operation.projection_pending or operation.pending_calendar_writes:
+            raise PlanConflict('Сначала заверши начатое обновление или удаление плана.')
+        base = operation.published_plan
+        decisions = base.get('manual_resolutions', {})
+        matches = [uid for uid in decisions if digest(uid)[:12] == reference.lower()]
+        if len(matches) != 1:
+            raise PlanConflict('По этому коду не удалось однозначно найти архивную отметку об удалении.')
+        uid = matches[0]
+        decision = decisions[uid]
+        if uid in base['rows'] or not isinstance(decision, dict) or decision.get('kind') != 'deleted':
+            raise PlanConflict('По этому коду нет принятой архивной отметки об удалении.')
+        observed = self._archived_deletion_observations(decision)
+        event_id = self._archived_event_id(observed)
+        calendar = base['calendar_id']
+        if not self.app._connected() or calendar not in {item['id'] for item in self.app._last_calendar_list}:
+            raise PlanConflict('Опубликованный календарь недоступен.')
+        refreshed = self._stable_archived_observations(calendar, uid, event_id, observed)
         if self.app.operations.load_all() != {operation.id: operation}:
             raise PlanConflict('Опубликованный план изменился во время проверки; повтори сверку позже.')
 
@@ -578,12 +585,12 @@ class PublishedPlanUpdates:
                     reason = 'изменился ID удалённого события'
                 elif candidate.get('etag') != expected['etag']:
                     etag = candidate.get('etag')
-                    if (preview and archived_etag_changes is not None
+                    if (archived_etag_changes is not None
                             and isinstance(etag, str) and etag.strip()
                             and expected['etag'].strip()
                             and all('iCalUID' not in item or item['iCalUID'] == uid
                                     for item in (remote, by_id) if isinstance(item, dict))):
-                        # Allow this version change only when rendering a read-only preview.
+                        # Only a read-only caller may collect drift for separate verification.
                         archived_etag_changes.add(uid)
                         continue
                     reason = 'изменилась версия отметки об удалении'
@@ -941,6 +948,155 @@ class PublishedPlanUpdates:
                     raise PlanConflict('В Calendar появился конфликт. Запись остановлена; нужен новый preview.')
         return remotes
 
+    def _verified_partial_checkpoint(self, operation):
+        """Reconstruct only the effects of this journal that Calendar still proves."""
+        journal = operation.pending_plan_update
+        base = operation.published_plan
+        conflict = 'Не удалось однозначно сверить частичную запись. Журнал сохранён; нужен оператор.'
+        core = {'base_hash', 'signature', 'operation', 'rows', 'attempted', 'applied'}
+        optional = {'tpu_moves', 'retained_attendance_classes', 'retained_without_replacement', 'attendance_restores'}
+        if (operation.status != 'confirmed' or not operation.projection_pending
+                or operation.pending_calendar_writes or not core.issubset(journal) or set(journal) - core - optional
+                or journal.get('base_hash') != digest(base)):
+            raise PlanConflict(conflict)
+        rows, attempted, applied = journal['rows'], journal['attempted'], journal['applied']
+        candidate = DraftOperationStore._deserialize(journal['operation'])
+        if (candidate.id != operation.id or candidate.version != operation.version + 1
+                or candidate.calendar_id != base['calendar_id']
+                or not isinstance(attempted, list) or len(attempted) != len(set(attempted))
+                or not isinstance(rows, dict) or not isinstance(applied, dict)
+                or not set(attempted).issubset(rows) or not set(applied).issubset(rows)
+                or not set(candidate.pending_calendar_writes).issubset(attempted)
+                or set(candidate.pending_calendar_writes.values()) - {'insert', 'update'}
+                or set(attempted).intersection(base.get('manual_resolutions', {}))
+                or set(attempted).intersection(base.get('attendance_deletions', {}))):
+            raise PlanConflict(conflict)
+
+        # Exact lookups detect foreign UIDs, manual edits, deletions and ambiguous
+        # unacknowledged inserts. In particular, absence after an insert is not
+        # evidence that the insert never happened.
+        archive_drift = set()
+        remotes = self.validate(operation, journal, archived_etag_changes=archive_drift)
+        checkpoint = deepcopy(operation)
+        previous_archives = {}
+        for uid in sorted(archive_drift):
+            decision = checkpoint.published_plan['manual_resolutions'][uid]
+            observed = self._archived_deletion_observations(decision)
+            refreshed = self._stable_archived_observations(base['calendar_id'], uid,
+                                                          self._archived_event_id(observed), observed)
+            previous_archives[uid] = observed
+            decision['observed'] = refreshed
+        for uid, event_id in applied.items():
+            if uid in base.get('manual_resolutions', {}):
+                continue  # validate checked both routes against the saved decision.
+            if (not remotes.get(uid) or remotes[uid]['id'] != event_id
+                    or not self.matches(remotes[uid], rows[uid]['data'])):
+                raise PlanConflict(conflict)
+        identities = {uid: remotes[uid]['id'] for uid in attempted if remotes.get(uid)}
+        if set(identities) != set(attempted):
+            raise PlanConflict(conflict)
+        reader = getattr(self.app.adapter, 'get_event_pairs', None)
+        pairs = reader(base['calendar_id'], identities) if identities and callable(reader) else {}
+        checkpoint_blocks = {item.id: item for item in checkpoint.blocks}
+        target_blocks = {item.id: item for item in candidate.blocks}
+        class_rows = {}
+        previous_rows = {}
+        for uid, event_id in identities.items():
+            old = base['rows'].get(uid)
+            target = rows[uid]
+            row = {**target, 'event_id': event_id}
+            by_uid, by_id = self._remote(base['calendar_id'], uid, old or row, pair=pairs.get(uid),
+                attempted_data=target['data'] if old and target['kind'] == 'class' else None)
+            verified = target if self.matches(by_uid, target['data']) else old
+            if (not verified or not self.matches(by_id, verified['data'])
+                    or not self.matches(by_uid, verified['data'])
+                    or by_uid.get('etag') != by_id.get('etag') or not by_uid.get('etag')
+                    or by_uid['etag'] != remotes[uid]['etag']
+                    or old and (old['event_id'] != event_id or old['kind'] != target['kind'])
+                    or verified is old and by_uid['etag'] != old['etag']):
+                raise PlanConflict(conflict)
+            saved = {**verified, 'event_id': event_id, 'etag': by_uid['etag']}
+            if not self._valid_saved_row(saved, uid):
+                raise PlanConflict(conflict)
+            if saved != old:
+                previous_rows[uid] = deepcopy(old)
+            checkpoint.published_plan['rows'][uid] = saved
+            if saved['kind'] == 'class':
+                state = self.app.classes.projection_state.get(uid)
+                if (state.get('calendar_id') not in (None, base['calendar_id'])
+                        or state.get('event_id') not in (None, event_id)
+                        or state.get('pending') not in (None, 'insert', 'update') or state.get('override')):
+                    raise PlanConflict(conflict)
+                class_rows[uid] = saved
+            elif verified is target:
+                block = target_blocks.get(uid)
+                if not block:
+                    raise PlanConflict(conflict)
+                expected = self.app.projector._event_data(block, candidate)
+                if encode({key: getattr(expected, key) for key in saved['data']}) != saved['data']:
+                    raise PlanConflict(conflict)
+                checkpoint_blocks[uid] = deepcopy(block)
+                checkpoint.calendar_event_ids[uid] = event_id
+
+        checkpoint.blocks = list(checkpoint_blocks.values())
+        history = checkpoint.published_plan.setdefault('recovery_history', {})
+        receipt = 'partial-update-' + digest(journal)
+        if receipt in history:
+            raise PlanConflict(conflict)
+        history[receipt] = {'kind': 'verified-partial-update', 'journal': deepcopy(journal),
+                            'previous_rows': previous_rows, 'previous_version': operation.version,
+                            'previous_signature': operation.content_hash, 'previous_archives': previous_archives}
+        checkpoint.published_plan['partial_checkpoint_review_required'] = True
+        checkpoint.version = candidate.version
+        checkpoint.published_plan['version'] = checkpoint.version
+        checkpoint.content_hash = ''  # Recalculate current inputs on the next preview.
+        checkpoint.pending_plan_update = {}
+        checkpoint.projection_pending = False
+        return checkpoint, class_rows
+
+    def preview_partial_checkpoint(self, operation, signature, now):
+        try:
+            checkpoint, _ = self._verified_partial_checkpoint(operation)
+        except Exception as error:
+            self.app.pending = None
+            detail = str(error) if isinstance(error, PlanConflict) else 'Сверка прерванной записи не завершена.'
+            return self.app.reply(detail + ' Старый журнал сохранён.')
+        token = uuid4().hex
+        self.app.pending = (token, now + timedelta(minutes=10), 'partial-checkpoint',
+                            (signature, digest(DraftOperationStore._serialize(checkpoint))), operation.id)
+        return self.app.reply('Расписание изменилось после частичной записи. '
+            f'Сверены прежние попытки записи: {len(operation.pending_plan_update["attempted"])}. '
+            'Сохрани результат сверки, чтобы рассчитать план по текущему расписанию. '
+            'События в Google Calendar останутся на своих местах.', [[
+                {'text': 'Сверить частичную запись', 'callback_data': 'pilot:apply:' + token},
+                {'text': 'Отмена', 'callback_data': 'pilot:cancel'}]])
+
+    def confirm_partial_checkpoint(self, pending):
+        self._require_access(pending)
+        _, _, _, (expected_signature, expected_digest), operation_id = pending
+        try:
+            operation = self.app.operations.load(operation_id)
+            _, _, _, signature, _ = self.app._source_only_inputs(
+                allow_source_review=True, allow_replacement_review=True)
+            if not self._signature_matches(expected_signature, signature):
+                raise PlanConflict('Расписание снова изменилось. Открой новый предпросмотр.')
+            checkpoint, class_rows = self._verified_partial_checkpoint(operation)
+            if (digest(DraftOperationStore._serialize(checkpoint)) != expected_digest
+                    or self.app.operations.load(operation_id) != operation):
+                raise PlanConflict('Результат сверки изменился. Открой новый предпросмотр.')
+            # Persist verified class receipts first. A crash leaves the old
+            # operation journal in place and these exact local writes can repeat.
+            for uid, row in class_rows.items():
+                self.app.classes.projection_state.put(uid, pending=None, event_id=row['event_id'],
+                    calendar_id=checkpoint.published_plan['calendar_id'],
+                    start=row['data']['dtstart'], end=row['data']['dtend'])
+            self.app.operations.save(checkpoint)
+            return self.app.reply('Частичная запись сверена. Старый журнал сохранён. '
+                                  'Открой /update_schedule для нового плана. Google Calendar не изменён.')
+        except Exception as error:
+            detail = str(error) if isinstance(error, PlanConflict) else 'Проверка не завершена. Повтори /update_schedule.'
+            return self.app.reply(detail + ' Google Calendar не изменён.')
+
     def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=()):
         if operation.pending_plan_update.get('kind') == 'delete':
             return self.app.reply('Удаление ещё не завершено. Открой /review_missing; не очищай журналы.')
@@ -983,7 +1139,9 @@ class PublishedPlanUpdates:
                     operation, settings, now, events, signature, busy, preview_reads=preview_reads,
                     archived_etag_changes=archived_etag_changes)
             if not self._signature_matches(payload['signature'], signature):
-                raise PlanConflict('Данные изменились после частичной записи. Продолжение остановлено; нужен оператор.')
+                if operation.pending_plan_update:
+                    return self.preview_partial_checkpoint(operation, signature, now)
+                raise PlanConflict('Источник изменился во время расчёта. Открой новый предпросмотр.')
             with preview_stage('calendar_plan_check'):
                 with preview_stage('calendar_attendance_restore_check'):
                     self.prepare_attendance_restores(operation, payload)

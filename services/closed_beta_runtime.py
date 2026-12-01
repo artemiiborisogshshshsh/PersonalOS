@@ -54,6 +54,7 @@ from services.telegram_learning_flow import TelegramLearningFlow
 from services.runtime_schedule import RuntimeSchedule
 from services.telegram_access_flow import TelegramAccessFlow
 from services.telegram_main_menu import menu_reply, with_menu_button
+from services.telegram_projects import PROJECT_COMMANDS, TelegramProjects
 from services.telegram_personal_plans import HOMEWORK_ACTION, TelegramPersonalPlans, PREFIX as PERSONAL_PLAN_PREFIX
 from services.telegram_voice_transcription import groq_free_api_key
 from services.telegram_plan_preview import TelegramPlanPreview, unresolved_preparations
@@ -243,6 +244,7 @@ class ClosedBetaApplication:
         self.menu_setting_pending = None
         self.plan_ui = TelegramPlanPreview(self)
         self.personal_plans = TelegramPersonalPlans(self)
+        self.projects = TelegramProjects(self)
         self.image_reader = ImageScheduleReader()
         self.image_path = self.directory / 'image_schedule.ics'
         self.updates = PublishedPlanUpdates(self) if enable_plan_updates else None
@@ -273,6 +275,7 @@ class ClosedBetaApplication:
                           '«Добавь задачу купить учебник». Создание задачи — после подтверждения. '
                           'Задачи хранятся в /tasks, время в Calendar им ещё не назначено.')
 
+        self.HELP += ' /projects — проекты и репетиторство; /unified_plan — общий план.'
         self.HELP += ' /manage — посещаемость занятий и предпросмотр плана.'
         self.HELP += ' /access — доступ и пробный период; /referral — приглашения; /saved_schedule, /materials и /export_data — сохранённые данные.'
         self.configure_access(access_store)
@@ -553,6 +556,17 @@ class ClosedBetaApplication:
         if text.lstrip().startswith('/'):
             self.handler.cancel_profile_preferences()
             self.plan_ui.clear()
+        self.projects.pending = None
+        if command in PROJECT_COMMANDS:
+            self.personal_plans.clear()
+            self.menu_setting_pending = None
+            denied = self.access.guard()
+            if denied:
+                return denied
+            try:
+                return self.projects.text(command, text.strip()[len(text.split()[0]):].strip())
+            except (OSError, ValueError):
+                return self.reply('Не удалось безопасно прочитать или сохранить проект. Повтори позже.')
         if command in {'/help', '/menu'} or text.strip().casefold() in {'помощь', 'команды', 'меню', 'что ты умеешь'}:
             self.personal_plans.clear()
             self.menu_setting_pending = None
@@ -1069,6 +1083,18 @@ class ClosedBetaApplication:
             return denied
         if not isinstance(data, str):
             return self.reply(self.HELP)
+        if data.startswith('projects:'):
+            self.pending = self.image_pending = None
+            self.image_editing = False
+            self.menu_setting_pending = None
+            self.handler.cancel_profile_preferences()
+            self.plan_ui.clear()
+            self.personal_plans.clear()
+            try:
+                return self.projects.callback(data)
+            except (OSError, ValueError):
+                return self.reply('Не удалось безопасно прочитать или сохранить проект. Повтори позже.')
+        self.projects.pending = None
         if data.startswith('personal:'):
             self.pending = self.image_pending = None
             self.image_editing = False

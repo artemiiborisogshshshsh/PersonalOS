@@ -7,6 +7,7 @@ MENU = {
         [{'text': 'Мой план', 'callback_data': 'main:plan'}],
         [{'text': 'Добавить личный план', 'callback_data': 'personal:new'}],
         [{'text': 'Задания и материалы', 'callback_data': 'main:learning'}],
+        [{'text': 'Проекты и репетиторство', 'callback_data': 'projects:open'}],
         [{'text': 'Посещаемость', 'callback_data': 'main:attendance'}],
         [{'text': 'Настройки', 'callback_data': 'main:settings'}],
         [{'text': 'Пригласить друзей', 'callback_data': 'main:referral'}],

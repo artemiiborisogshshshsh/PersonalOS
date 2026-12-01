@@ -379,8 +379,29 @@ def test_preview_reuses_calendar_baseline_for_existing_rows(tmp_path, monkeypatc
     monkeypatch.setattr(calendar, 'get_event_pairs', read_pairs, raising=False)
     monkeypatch.setattr(calendar, 'get_preview_event_pairs',
                         lambda cal, identities, **_: read_pairs(cal, identities), raising=False)
-    move(content)
+    list_calendars = Mock(wraps=calendar.list_visible_calendars)
+    list_events = Mock(wraps=calendar.list_events_in_calendar)
+    monkeypatch.setattr(calendar, 'list_visible_calendars', list_calendars)
+    monkeypatch.setattr(calendar, 'list_events_in_calendar', list_events)
     writes = list(calendar.writes)
-    assert 'Обновление плана' in app.handle_text('101', '/weekly_preview')['text']
+
+    assert 'Изменений и повторных записей нет' in app.handle_text('101', '/weekly_preview')['text']
+    list_calendars.assert_called_once_with()
+    calls.clear()
+    list_calendars.reset_mock()
+    list_events.reset_mock()
+
+    move(content)
+    calendar.calendars['Личное'] = 'Личное'
+    preview = app.handle_text('101', '/update_schedule')
+    assert 'Обновление плана' in preview['text']
+    list_calendars.assert_called_once_with()
+    assert {call.args[0] for call in list_events.call_args_list} == set(calendar.calendars)
     assert len(calls) == 1 and calls[0].keys() == baseline.keys()
     assert calendar.writes == writes
+
+    list_calendars.reset_mock()
+    list_calendars.return_value = []
+    result = app.handle_callback('101', confirmation(preview))
+    assert 'Опубликованный календарь недоступен' in result['text']
+    assert list_calendars.called and calendar.writes == writes

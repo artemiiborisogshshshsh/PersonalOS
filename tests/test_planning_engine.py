@@ -9,7 +9,7 @@ from planning_engine import (
     Constraint, TimeWindowConstraint, DependencyConstraint, ResourceConstraint,
     DurationConstraint, SleepConstraint, create_planning_item_from_university_event,
     create_planning_item_from_task, create_planning_item_from_preparation_block,
-    MaxContinuousWorkConstraint,
+    MaxContinuousWorkConstraint, PreparationBreakConstraint,
 )
 from models import UniversityEvent, PreparationBlock, Project, Task, EventType, ProjectStatus, TaskStatus, TaskPriority
 from ids import IDGenerator
@@ -350,6 +350,49 @@ def test_evaluate_item_slot():
     assert score != float('-inf')  # Should not violate any hard constraints
     assert isinstance(score, float)
     assert score > float('-inf')
+
+
+def test_score_breakdown_formats_only_unnamed_callables():
+    class Score:
+        def __call__(self, item, slot, schedule):
+            return 1.0
+
+        def __str__(self):
+            assert not hasattr(self, '__name__')
+            return 'unnamed score'
+
+    named = Score()
+    named.__name__ = 'named score'
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()], scoring_functions=[named, Score()])
+    item = PlanningItem('item', 'Task', '', PlanningItemType.CUSTOM)
+    start = datetime(2026, 9, 1, 10)
+    slot = TimeSlot(start, start + timedelta(hours=1))
+
+    assert engine.evaluate_item_slot(item, slot, Schedule()) == 2.0
+    assert slot.score_breakdown == {'TimeWindowConstraint': 0.0, 'named score': 1.0, 'unnamed score': 1.0}
+
+
+def test_each_preparation_uses_the_latest_occupied_intervals():
+    start = datetime(2026, 9, 1, 10)
+    items = [
+        PlanningItem(str(i), 'Prep', '', PlanningItemType.PREPARATION_BLOCK,
+                     duration_minutes=30, metadata={'is_preparation': True})
+        for i in range(3)
+    ]
+    engine = PlanningEngine(
+        constraints=[PreparationBreakConstraint(break_minutes=15)],
+        scoring_functions=[lambda item, slot, schedule: 0.0],
+        num_candidates=1, strategy_weights={'greedy': 1.0},
+    )
+    schedule = engine.schedule_items(items, start, start + timedelta(hours=2), 5)
+    first_slots = [min(s.start for s in schedule.slots if s.scheduled_item_id == item.id) for item in items]
+    assert first_slots == [start + timedelta(minutes=m) for m in (0, 45, 90)]
+
+    # Direct scoring of a returned, editable schedule must see later changes.
+    adjacent = TimeSlot(start - timedelta(minutes=30), start)
+    assert engine.evaluate_item_slot(items[0], adjacent, schedule) == float('-inf')
+    schedule.slots.clear()
+    assert engine.evaluate_item_slot(items[0], adjacent, schedule) == 0.0
 
 
 def test_schedule_simple_items():

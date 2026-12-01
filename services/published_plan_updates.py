@@ -940,7 +940,7 @@ class PublishedPlanUpdates:
                     raise PlanConflict('В Calendar появился конфликт. Запись остановлена; нужен новый preview.')
         return remotes
 
-    def preview(self, operation, settings, now, events, signature, busy):
+    def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=()):
         if operation.pending_plan_update.get('kind') == 'delete':
             return self.app.reply('Удаление ещё не завершено. Открой /review_missing; не очищай журналы.')
         started_moves = []
@@ -954,9 +954,14 @@ class PublishedPlanUpdates:
                 f'{format_interval(old.dtstart, old.dtend, timezone)} → '
                 f'{format_interval(start, end, timezone)}. Новое время уже наступило.')
         try:
+            preview_reads = None
+            if not operation.pending_plan_update and callable(getattr(self.app.adapter, 'get_preview_event_pairs', None)):
+                # Each visible ID has already been read for this preview's availability check.
+                preview_reads = {item['id']: {} for item in visible_calendars if item.get('id')}
             if not operation.pending_plan_update and self._signature_matches(operation.content_hash, signature):
                 with preview_stage('calendar_plan_check'):
-                    self.validate(operation, preview=True, archived_etag_changes=archived_etag_changes)
+                    self.validate(operation, preview=True, preview_reads=preview_reads,
+                                  archived_etag_changes=archived_etag_changes)
                 notice = ''
                 if operation.omitted_preparations:
                     notice = (f'\nС твоего согласия пропущено подготовок с прошедшим сроком: '
@@ -972,8 +977,6 @@ class PublishedPlanUpdates:
                     ]))
                 return self.app.reply('\n'.join(['Этот план уже опубликован. Изменений и повторных записей нет.' + notice,
                                                  *started_moves, *missing]))
-            preview_reads = {} if not operation.pending_plan_update and callable(
-                getattr(self.app.adapter, 'get_preview_event_pairs', None)) else None
             with preview_stage('build_plan'):
                 payload = deepcopy(operation.pending_plan_update) or self.build(
                     operation, settings, now, events, signature, busy, preview_reads=preview_reads,
@@ -1389,17 +1392,32 @@ class PublishedPlanUpdates:
         calendar = base['calendar_id']
         if calendar not in {row['id'] for row in self.app.adapter.list_visible_calendars()}:
             raise PlanConflict('Опубликованный календарь недоступен.')
+        decisions = base.get('manual_resolutions', {})
+        manual_deletions = {uid for uid in base['rows'] if decisions.get(uid, {}).get('kind') == 'deleted'}
+        read_pairs = getattr(self.app.adapter, 'get_event_pairs', None)
+        pairs = None
+        if callable(read_pairs):
+            # Only deletions need both routes. Other published rows still get a fresh exact UID check.
+            needs_id = payload['rows'].keys() | manual_deletions
+            identities = {uid: row['event_id'] if uid in needs_id else None for uid, row in base['rows'].items()}
+            if any(not identities[uid] for uid in needs_id & identities.keys()):
+                raise PlanConflict('Нет сохранённого ID удаляемого события Calendar.')
+            pairs = read_pairs(calendar, identities)
+            if not isinstance(pairs, dict) or pairs.keys() != identities.keys():
+                raise PlanConflict('Calendar не подтвердил все записи для проверки удаления.')
         for uid, old in base['rows'].items():
-            remote = self.app.adapter.get_event_by_uid(calendar, uid, strict=True)
-            if base.get('manual_resolutions', {}).get(uid, {}).get('kind') == 'deleted':
-                _, by_id = self._remote(calendar, uid, old)
+            remote = (pairs[uid][0] if pairs is not None
+                      else self.app.adapter.get_event_by_uid(calendar, uid, strict=True))
+            if uid in manual_deletions:
+                _, by_id = self._remote(calendar, uid, old, pair=pairs[uid] if pairs is not None else None)
                 if not self.deleted(remote, old['event_id']) or not self.deleted(by_id, old['event_id']):
                     raise PlanConflict('Принятое удаление изменилось в Calendar; нужен /review_calendar.')
                 continue
             removed = uid in payload['rows']
             if removed:
                 # Both lookup routes must agree: never delete a replacement ID.
-                by_id = self.app.adapter.get_event_by_id(calendar, old['event_id'], strict=True)
+                by_id = pairs[uid][1] if pairs is not None else self.app.adapter.get_event_by_id(
+                    calendar, old['event_id'], strict=True)
                 absent = self.deleted(by_id, old['event_id'])
                 if self.deleted(remote, old['event_id']) and absent and uid in payload['attempted']:
                     continue

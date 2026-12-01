@@ -508,11 +508,15 @@ class ClosedBetaApplication:
         return {'text': text, 'buttons': buttons or []}
 
     def _connected(self):
+        return self._connection_calendars() is not None
+
+    def _connection_calendars(self):
         if not self.adapter.is_initialized and not asyncio.run(self.adapter.initialize()):
-            return False
+            return None
         # The pilot adapter authenticates without creating a calendar.
-        self._last_calendar_list = self.adapter.list_visible_calendars()
-        return True
+        calendars = self.adapter.list_visible_calendars()
+        self._last_calendar_list = calendars
+        return calendars
 
     def _calendar_disconnected(self):
         token_path = getattr(self.adapter, 'token_path', None)
@@ -1221,7 +1225,8 @@ class ClosedBetaApplication:
         return self.reply('Эта кнопка больше не поддерживается. Открой /weekly_preview.')
 
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
-                check_calendar=True):
+                check_calendar=True, preview_calendars=None):
+        """Fill the optional preview list from this request's connection check."""
         self._input_signature_context = None
         self.verified_tpu_moves = {}
         self.started_tpu_moves = {}
@@ -1567,10 +1572,13 @@ class ClosedBetaApplication:
                 alternatives.add(input_signature(eligible))
         if check_calendar:
             with preview_stage('calendar_availability'):
-                if not self._connected():
+                calendars = self._connection_calendars()
+                if calendars is None:
                     raise CalendarNotConnected()
+                if preview_calendars is not None:
+                    preview_calendars.extend(calendars)
                 availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                busy = availability.load(now, settings.profile.planning_horizon_end(now))
+                busy = availability.load(now, settings.profile.planning_horizon_end(now), calendars=preview_calendars)
         else:
             busy = []
         self._input_signature_context = (signature, alternatives)
@@ -1622,8 +1630,9 @@ class ClosedBetaApplication:
         operations = list(self.operations.load_all().values())
         if self.updates and len(operations) == 1 and operations[0].pending_plan_update.get('kind') == 'learning':
             return self.updates.sync_learning(preview_only=True)
+        preview_calendars = []
         try:
-            settings, now, events, signature, busy = self._inputs()
+            settings, now, events, signature, busy = self._inputs(preview_calendars=preview_calendars)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():
                 raise
@@ -1664,7 +1673,8 @@ class ClosedBetaApplication:
                         {'text': 'Восстановить календарь', 'callback_data': f'pilot:apply:{token}'},
                         {'text': 'Отмена', 'callback_data': 'pilot:cancel'},
                     ]])
-            return self.updates.preview(operation, settings, now, events, signature, busy)
+            return self.updates.preview(operation, settings, now, events, signature, busy,
+                                        visible_calendars=preview_calendars)
         if operation and operation.content_hash != signature:
             if self.updates and operation.projection_pending:
                 return self.reply('Источник, настройки или горизонт изменились при незавершённой публикации. '

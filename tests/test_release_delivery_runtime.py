@@ -33,6 +33,7 @@ def test_release_check_runs_after_verified_poll_and_failure_does_not_stop_poll(t
         if responses:
             return responses.pop(0)
         raise KeyboardInterrupt()
+    monkeypatch.setattr('services.invited_beta_runtime.requests.Session.get', staticmethod(get))
     monkeypatch.setattr('services.invited_beta_runtime.requests.get', get)
     try:
         bot.run_forever(workers=1, max_pending=2)
@@ -58,6 +59,7 @@ def test_malformed_success_payload_does_not_trigger_release_check(tmp_path, monk
         if responses:
             return responses.pop()
         raise KeyboardInterrupt()
+    monkeypatch.setattr('services.invited_beta_runtime.requests.Session.get', staticmethod(get))
     monkeypatch.setattr('services.invited_beta_runtime.requests.get', get)
     try:
         bot.run_forever(workers=1, max_pending=2)

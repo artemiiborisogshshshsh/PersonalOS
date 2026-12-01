@@ -57,6 +57,7 @@ from services.telegram_main_menu import menu_reply, with_menu_button
 from services.telegram_personal_plans import (
     HOMEWORK_ACTION, PREPARATION_ACTION, PREFIX as PERSONAL_PLAN_PREFIX, TelegramPersonalPlans,
 )
+from services.telegram_projects import PROJECT_COMMANDS, TelegramProjects
 from services.telegram_voice_transcription import groq_free_api_key
 from services.telegram_plan_preview import TelegramPlanPreview, unresolved_preparations
 from services.source_update_notices import (
@@ -245,6 +246,7 @@ class ClosedBetaApplication:
         self.menu_setting_pending = None
         self.plan_ui = TelegramPlanPreview(self)
         self.personal_plans = TelegramPersonalPlans(self)
+        self.projects = TelegramProjects(self)
         self.image_reader = ImageScheduleReader()
         self.image_path = self.directory / 'image_schedule.ics'
         self.updates = PublishedPlanUpdates(self) if enable_plan_updates else None
@@ -275,6 +277,7 @@ class ClosedBetaApplication:
                           '«Добавь задачу купить учебник». Создание задачи — после подтверждения. '
                           'Задачи хранятся в /tasks, время в Calendar им ещё не назначено.')
 
+        self.HELP += ' /projects — проекты и репетиторство; /unified_plan — общий план.'
         self.HELP += ' /manage — посещаемость занятий и предпросмотр плана.'
         self.HELP += ' /access — доступ и пробный период; /referral — приглашения; /saved_schedule, /materials и /export_data — сохранённые данные.'
         self.configure_access(access_store)
@@ -555,6 +558,17 @@ class ClosedBetaApplication:
         if text.lstrip().startswith('/'):
             self.handler.cancel_profile_preferences()
             self.plan_ui.clear()
+        self.projects.pending = None
+        if command in PROJECT_COMMANDS:
+            self.personal_plans.clear()
+            self.menu_setting_pending = None
+            denied = self.access.guard()
+            if denied:
+                return denied
+            try:
+                return self.projects.text(command, text.strip()[len(text.split()[0]):].strip())
+            except (OSError, ValueError):
+                return self.reply('Не удалось безопасно прочитать или сохранить проект. Повтори позже.')
         if command in {'/help', '/menu'} or text.strip().casefold() in {'помощь', 'команды', 'меню', 'что ты умеешь'}:
             self.personal_plans.clear()
             self.menu_setting_pending = None
@@ -1071,6 +1085,18 @@ class ClosedBetaApplication:
             return denied
         if not isinstance(data, str):
             return self.reply(self.HELP)
+        if data.startswith('projects:'):
+            self.pending = self.image_pending = None
+            self.image_editing = False
+            self.menu_setting_pending = None
+            self.handler.cancel_profile_preferences()
+            self.plan_ui.clear()
+            self.personal_plans.clear()
+            try:
+                return self.projects.callback(data)
+            except (OSError, ValueError):
+                return self.reply('Не удалось безопасно прочитать или сохранить проект. Повтори позже.')
+        self.projects.pending = None
         if data.startswith('personal:'):
             self.pending = self.image_pending = None
             self.image_editing = False
@@ -1221,6 +1247,11 @@ class ClosedBetaApplication:
         except Exception:
             return self.reply('Не удалось проверить настройки. Повтори /start; Calendar не изменялся.')
         return self.reply('Эта кнопка больше не поддерживается. Открой /weekly_preview.')
+
+    def planning_busy(self, start, end):
+        """Read shared Google occupancy plus confirmed local tutoring."""
+        availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
+        return availability.load(start, end, local_commitments=self.projects.tutoring.fixed_commitments())
 
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
                 check_calendar=True):
@@ -1571,8 +1602,7 @@ class ClosedBetaApplication:
             with preview_stage('calendar_availability'):
                 if not self._connected():
                     raise CalendarNotConnected()
-                availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                busy = availability.load(now, settings.profile.planning_horizon_end(now))
+                busy = self.planning_busy(now, horizon_end)
         else:
             busy = []
         self._input_signature_context = (signature, alternatives)
@@ -1817,9 +1847,13 @@ class ClosedBetaApplication:
                 return self.reply('Не все подготовки согласованы. Нужен новый предпросмотр; записи не было.')
             owned_ids = self._verified_preparation_ids(operation)
             for block in operation.blocks:
-                if any((event.calendar_id, event.event_id) not in owned_ids and event.start < block.end and event.end > block.start
-                       for event in busy):
-                    return self.reply('В Calendar появился конфликт. Запись остановлена; открой /weekly_preview.')
+                conflict = next((event for event in busy
+                                 if (event.calendar_id, event.event_id) not in owned_ids
+                                 and event.start < block.end and event.end > block.start), None)
+                if conflict is not None:
+                    reason = ('В Calendar появился конфликт.' if conflict.calendar_id is not None
+                              else 'Появилось пересечение с занятием по репетиторству.')
+                    return self.reply(f'{reason} Запись остановлена; открой /weekly_preview.')
             # Journal precedes ALL writes, including classes, for restart safety.
             operation.projection_pending = True
             self.operations.save(operation)

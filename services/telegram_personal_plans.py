@@ -490,7 +490,7 @@ class TelegramPersonalPlans:
                     self.clear()
                     return with_menu_button(self.app.reply('Событие уже изменилось в Google Calendar. Проверь календарь.'))
             else:
-                busy = CalendarAvailabilityService(adapter, excluded_calendar_names=()).load(plan.start, plan.end)
+                busy = self.app.planning_busy(plan.start, plan.end)
                 overlaps = [item for item in busy if item.start < plan.end and item.end > plan.start]
                 if overlaps:
                     titles = ', '.join(item.title[:65] for item in overlaps[:3])

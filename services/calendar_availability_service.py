@@ -19,7 +19,7 @@ DEFAULT_EXCLUDED_CALENDARS = {
 
 @dataclass(frozen=True)
 class CalendarBusyEvent:
-    calendar_id: str
+    calendar_id: str | None
     calendar_name: str
     event_id: str
     title: str
@@ -45,7 +45,8 @@ class CalendarAvailabilityService:
             name.casefold() for name in excluded_calendar_names
         }
 
-    def load(self, start: datetime, end: datetime) -> List[CalendarBusyEvent]:
+    def load(self, start: datetime, end: datetime, *,
+             local_commitments: Iterable[FixedCommitment] = ()) -> List[CalendarBusyEvent]:
         result: List[CalendarBusyEvent] = []
         for calendar in self.calendar_adapter.list_visible_calendars():
             calendar_id = calendar.get('id')
@@ -89,6 +90,10 @@ class CalendarAvailabilityService:
                         and calendar_name.casefold() in self.excluded_calendar_names else ''
                     ),
                 ))
+        result.extend(
+            CalendarBusyEvent(None, 'Общий план', block.id, block.title, block.start, block.end)
+            for block in local_commitments if block.start < end and block.end > start
+        )
         return result
 
     def hard_commitments(
@@ -102,7 +107,8 @@ class CalendarAvailabilityService:
         """
         return [
             FixedCommitment(
-                id=f'google:{event.calendar_id}:{event.event_id}',
+                id=(f'google:{event.calendar_id}:{event.event_id}' if event.calendar_id is not None
+                    else f'local:{event.event_id}'),
                 title=event.title,
                 start=event.start,
                 end=event.end,
@@ -110,7 +116,7 @@ class CalendarAvailabilityService:
                 metadata={
                     'calendar_id': event.calendar_id,
                     'google_event_id': event.event_id,
-                    'external_google_event': True,
+                    'external_google_event': event.calendar_id is not None,
                     'preparation_scope': event.preparation_scope,
                 },
             )

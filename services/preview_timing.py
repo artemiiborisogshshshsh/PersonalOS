@@ -49,8 +49,13 @@ def measure_preview(update):
     finally:
         stages.reset(token)
         with lock:
-            metrics = ' '.join(f'{stage}_ms={round(seconds * 1000)} {stage}_count={counts[stage]}'
-                               for stage, seconds in timings.items())
+            # Hosting log viewers truncate long lines. Keep user-facing latency
+            # and its principal stages ahead of individual provider requests.
+            summary_stages = ('calendar_availability', 'build_plan', 'calendar_plan_check', 'source_fetch')
+            ordered = [name for name in summary_stages if name in timings]
+            ordered.extend(name for name in timings if name not in summary_stages)
+            metrics = ' '.join(f'{stage}_ms={round(timings[stage] * 1000)} {stage}_count={counts[stage]}'
+                               for stage in ordered)
         logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d %s',
                     command, delay, round((monotonic() - started) * 1000),
                     metrics)

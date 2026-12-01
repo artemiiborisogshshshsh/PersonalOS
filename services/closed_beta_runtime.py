@@ -510,8 +510,11 @@ class ClosedBetaApplication:
     def _connected(self):
         return self._connection_calendars() is not None
 
+    def _initialize_calendar(self):
+        return self.adapter.is_initialized or asyncio.run(self.adapter.initialize())
+
     def _connection_calendars(self):
-        if not self.adapter.is_initialized and not asyncio.run(self.adapter.initialize()):
+        if not self._initialize_calendar():
             return None
         # The pilot adapter authenticates without creating a calendar.
         calendars = self.adapter.list_visible_calendars()
@@ -817,6 +820,8 @@ class ClosedBetaApplication:
         if not self.updates or len(operations) != 1 or operations[0].status != 'confirmed':
             return
         old = operations[0]
+        if old.published_plan.get('partial_checkpoint_review_required'):
+            return
         if old.pending_plan_update.get('kind') == 'learning':
             raise PlanConflict('Сначала нужно завершить сохранение материалов в Google Calendar.')
         previous_pending, self.pending = self.pending, None
@@ -1579,7 +1584,7 @@ class ClosedBetaApplication:
                 if preview_calendars is not None:
                     preview_calendars.extend(calendars)
                 availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                busy = availability.load(now, settings.profile.planning_horizon_end(now), calendars=preview_calendars)
+                busy = availability.load(now, horizon_end, calendars=calendars)
         else:
             busy = []
         self._input_signature_context = (signature, alternatives)
@@ -1629,6 +1634,21 @@ class ClosedBetaApplication:
             return self.updates.sync_learning(preview_only=True)
         preview_calendars = []
         try:
+            if self.updates and len(operations) == 1:
+                operation = operations[0]
+                journal = operation.pending_plan_update
+                if journal and not journal.get('kind') and journal.get('signature'):
+                    # A local checkpoint can verify the old writes even if a lesson
+                    # disappeared. A resumable update still needs the full source guards below.
+                    _, now, _, signature, _ = self._source_only_inputs(
+                        allow_source_review=True, allow_replacement_review=True)
+                    if not self.signature_matches(journal['signature'], signature):
+                        self.pending = None
+                        if background:
+                            return self.reply('Для сверки прерванной записи открой /update_schedule.')
+                        if not self._initialize_calendar():
+                            raise CalendarNotConnected()
+                        return self.updates.preview_partial_checkpoint(operation, signature, now)
             settings, now, events, signature, busy = self._inputs(preview_calendars=preview_calendars)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():
@@ -1646,7 +1666,7 @@ class ClosedBetaApplication:
                             event.id for event in events if event.state in {
                                 PersonalEventState.CONFIRMED, PersonalEventState.MOVED
                             } and now <= event.start_time < settings.profile.planning_horizon_end(now)
-                        ], signature, now)
+                        ], signature, now, read_calendars={item['id'] for item in preview_calendars if item.get('id')})
                 except PlanConflict as error:
                     if background and error.__cause__ is not None:
                         # Recovery wraps failure of the read-only calendar probe.
@@ -1799,6 +1819,10 @@ class ClosedBetaApplication:
             return self.updates.apply_deletion(pending)
         if pending[2] == 'calendar-resolution':
             return self.updates.accept_calendar(pending)
+        if pending[2] == 'partial-checkpoint':
+            if background:
+                return self.reply('Сверку прерванной записи нужно подтвердить в Telegram.')
+            return self.updates.confirm_partial_checkpoint(pending)
         if pending[2] == 'plan-update':
             return self.updates.apply(pending, raise_on_error=True) if background else self.updates.apply(pending)
         if pending[2] == 'class-calendar-recovery':

@@ -292,7 +292,7 @@ def test_stale_expired_cancelled_and_restarted_update_buttons(tmp_path):
     assert calendar.writes == before
 
 
-def test_changed_source_after_partial_write_does_not_recalculate_pending_target(tmp_path):
+def crash_then_change_source(tmp_path):
     app, calendar, content, factory = setup(tmp_path)
     move(content)
     token = confirmation(app.handle_text('101', '/weekly_preview'))
@@ -301,10 +301,106 @@ def test_changed_source_after_partial_write_does_not_recalculate_pending_target(
         app.handle_callback('101', token)
     content['ics'] = content['ics'].replace(b'040000Z', b'050000Z').replace(b'053000Z', b'063000Z')
     restarted = factory(tmp_path, '101', calendar)
+    return restarted, calendar, content
+
+
+def test_changed_source_after_partial_write_keeps_journal_until_explicit_checkpoint(tmp_path):
+    restarted, calendar, _ = crash_then_change_source(tmp_path)
+    operation = next(iter(restarted.operations.load_all().values()))
+    original = DraftOperationStore._serialize(operation)
     before = list(calendar.writes)
     response = restarted.handle_text('101', '/weekly_preview')
     assert 'после частичной записи' in response['text']
-    assert not response['buttons'] and calendar.writes == before
+    assert response['buttons'][0][0]['text'] == 'Сверить частичную запись'
+    assert DraftOperationStore._serialize(restarted.operations.load(operation.id)) == original
+    assert calendar.writes == before
+    token = confirmation(response)
+    result = restarted.handle_callback('101', token)
+    assert 'Частичная запись сверена' in result['text'], result
+    assert 'устарело' in restarted.handle_callback('101', token)['text']
+    checkpoint = restarted.operations.load(operation.id)
+    assert not checkpoint.pending_plan_update and not checkpoint.projection_pending
+    receipt, = checkpoint.published_plan['recovery_history'].values()
+    assert receipt['journal'] == original['pending_plan_update']
+    assert calendar.writes == before
+    fresh = restarted.handle_text('101', '/update_schedule')
+    assert 'Подтвердить обновление' == fresh['buttons'][0][0]['text'], fresh
+    assert calendar.writes == before
+    assert 'обновлён и проверен' in restarted.handle_callback('101', confirmation(fresh))['text']
+    stable_writes = list(calendar.writes)
+    assert 'уже опубликован' in restarted.handle_text('101', '/update_schedule')['text']
+    assert calendar.writes == stable_writes
+
+
+@pytest.mark.parametrize('change', ['remote', 'etag', 'source', 'journal'])
+def test_partial_checkpoint_revalidates_before_archiving_journal(tmp_path, change):
+    app, calendar, content = crash_then_change_source(tmp_path)
+    preview = app.handle_text('101', '/weekly_preview')
+    token = confirmation(preview)
+    operation = next(iter(app.operations.load_all().values()))
+    uid = operation.pending_plan_update['attempted'][0]
+    if change in {'remote', 'etag'}:
+        remote = next(event for event in calendar.remote.values() if event['iCalUID'] == uid)
+        remote['summary' if change == 'remote' else 'etag'] = 'Ручная правка'
+    elif change == 'source':
+        move(content)
+    else:
+        operation.pending_plan_update['signature'] = 'other journal'
+        app.operations.save(operation)
+    original = DraftOperationStore._serialize(app.operations.load(operation.id))
+    before = list(calendar.writes)
+    result = app.handle_callback('101', token)
+    assert 'Частичная запись сверена' not in result['text']
+    assert DraftOperationStore._serialize(app.operations.load(operation.id)) == original
+    assert calendar.writes == before
+
+
+@pytest.mark.parametrize('stop_at,remove', [(1, False), (2, False), (1, True)])
+def test_partial_checkpoint_verifies_inserted_classes_and_preparations(tmp_path, stop_at, remove):
+    app, calendar, content, factory = setup(tmp_path)
+    new_class = ICS.split(b'BEGIN:VEVENT')[1].split(b'END:VEVENT')[0]
+    new_class = new_class.replace(b'pilot-lecture', b'added-class').replace(b'20260924', b'20260925')
+    content['ics'] = ICS.replace(b'END:VCALENDAR', b'BEGIN:VEVENT' + new_class + b'END:VEVENT\r\nEND:VCALENDAR')
+    preview = app.handle_text('101', '/weekly_preview')
+    original_insert = calendar._insert_event
+    inserted = []
+    def interrupt(data, calendar_id, **kwargs):
+        event_id = original_insert(data, calendar_id, **kwargs)
+        inserted.append((calendar_id, event_id))
+        if len(inserted) == stop_at:
+            raise ProcessCrash()
+        return event_id
+    calendar._insert_event = interrupt
+    with pytest.raises(ProcessCrash):
+        app.handle_callback('101', confirmation(preview))
+    calendar._insert_event = original_insert
+    if remove:
+        del calendar.remote[inserted[-1]]
+    content['ics'] = content['ics'].replace(b'20260924T030000Z', b'20260924T040000Z').replace(
+        b'20260924T043000Z', b'20260924T053000Z')
+    restarted = factory(tmp_path, '101', calendar)
+    original = next(iter(restarted.operations.load_all().values()))
+    writes = list(calendar.writes)
+    recovery = restarted.handle_text('101', '/update_schedule')
+    if remove:
+        assert 'неоднозначен' in recovery['text'] and not recovery['buttons']
+        assert restarted.operations.load(original.id).pending_plan_update == original.pending_plan_update
+    else:
+        assert 'Сверить частичную запись' == recovery['buttons'][0][0]['text'], recovery
+        saved = restarted.handle_callback('101', confirmation(recovery))
+        assert 'Частичная запись сверена' in saved['text'], saved
+        checkpoint = restarted.operations.load(original.id)
+        saved_rows = checkpoint.published_plan['rows']
+        for key in inserted:
+            remote = calendar.remote[key]
+            uid = remote['iCalUID']
+            assert saved_rows[uid]['event_id'] == key[1]
+            assert saved_rows[uid]['etag'] == remote['etag']
+            if saved_rows[uid]['kind'] == 'preparation':
+                assert checkpoint.calendar_event_ids[uid] == key[1]
+                assert any(block.id == uid for block in checkpoint.blocks)
+        assert checkpoint.published_plan['recovery_history']
+    assert calendar.writes == writes
 
 
 def test_real_entrypoint_onboarding_publish_and_confirmed_update(tmp_path, monkeypatch):

@@ -68,6 +68,26 @@ def setup(tmp_path):
     return app, calendar, content, factory
 
 
+def test_missing_class_allows_partial_checkpoint_before_separate_deletion_review(tmp_path):
+    app, calendar, content, factory = setup(tmp_path)
+    # Move just the first class, interrupt after the Google update, then lose the other class.
+    moved = ICS.replace(b'030000Z', b'040000Z').replace(b'043000Z', b'053000Z')
+    content['ics'] = BOTH.replace(ICS.split(b'END:VCALENDAR')[0], moved.split(b'END:VCALENDAR')[0])
+    token = confirmation(app.handle_text('101', '/update_schedule'))
+    calendar.crash_after_write = True
+    with pytest.raises(ProcessCrash):
+        app.handle_callback('101', token)
+    writes = list(calendar.writes)
+    content['ics'] = moved
+    app = factory(tmp_path)
+    preview = app.handle_text('101', '/update_schedule')
+    assert preview['buttons'][0][0]['text'] == 'Сверить частичную запись'
+    assert 'Частичная запись сверена' in app.handle_callback('101', confirmation(preview))['text']
+    app._refresh_background_schedule('Asia/Tomsk')
+    assert '/review_missing' in app.handle_text('101', '/update_schedule')['text']
+    assert calendar.writes == writes
+
+
 def test_disappearance_requires_review_and_confirmation_then_repeat_is_inert(tmp_path):
     app, calendar, content, _ = setup(tmp_path)
     content['ics'] = OTHER

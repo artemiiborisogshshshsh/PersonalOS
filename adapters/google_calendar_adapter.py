@@ -355,6 +355,39 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if not page_token:
                 return events
 
+    def list_availability_events(self, calendar_ids, start, end):
+        """Read fresh event intervals across calendars, following each calendar's own pages."""
+        if self.service is None:
+            raise RuntimeError('Adapter not initialized')
+        events = {calendar_id: [] for calendar_id in calendar_ids}
+        pending = [(calendar_id, None) for calendar_id in events]
+        query = {
+            'timeMin': self._format_datetime(start), 'timeMax': self._format_datetime(end),
+            'singleEvents': True, 'orderBy': 'startTime', 'maxResults': 2500,
+            'fields': 'nextPageToken,items(id,status,summary,description,start(dateTime),end(dateTime))',
+        }
+        while pending:
+            next_pages = []
+            # A single calendar page may contain thousands of events. Bound each response batch.
+            for offset in range(0, len(pending), 10):
+                requests = [(calendar_id, self.service.events().list(
+                    calendarId=calendar_id, pageToken=token, **query))
+                    for calendar_id, token in pending[offset:offset + 10]]
+                if len(requests) == 1:
+                    calendar_id, request = requests[0]
+                    pages = {calendar_id: request.execute()}
+                else:
+                    observed = retry_read(
+                        lambda: self._execute_read_batch(requests, 'calendar_availability_http_batch'),
+                        reconnect=lambda: self.service._http.close())
+                    pages = {calendar_id: observed[calendar_id][0] for calendar_id, _ in requests}
+                for calendar_id, page in pages.items():
+                    events[calendar_id].extend(page.get('items', []))
+                    if page.get('nextPageToken'):
+                        next_pages.append((calendar_id, page['nextPageToken']))
+            pending = next_pages
+        return events
+
     def move_external_event(
         self,
         calendar_id: str,
@@ -840,6 +873,25 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 pairs.update(self.get_event_pairs(calendar_id, exact))
         return pairs
 
+    def _execute_read_batch(self, entries, stage, *, allow_missing=False):
+        observed = {}
+        batch = self.service.new_batch_http_request()
+        for index, (key, request) in enumerate(entries):
+            def received(request_id, response, exception, key=key):
+                observed[key] = (response, exception)
+            batch.add(request, request_id=str(index), callback=received)
+        with preview_stage(stage):
+            batch.execute()
+        errors = [error for _, error in observed.values() if error is not None]
+        # A permission or other permanent failure takes precedence over a transient error.
+        for error in errors:
+            if not transient_error(error) and not (allow_missing and self._was_already_deleted(error)):
+                raise error
+        for error in errors:
+            if transient_error(error):
+                raise error
+        return observed
+
     def get_event_pairs(self, calendar_id: str, identities: Dict[str, Optional[str]], *,
                         require_matching_uid: bool = False, retry_transient: bool = True):
         """Fresh exact UID/ID reads in bounded HTTP batches; no writes or cache.
@@ -860,28 +912,7 @@ class GoogleCalendarAdapter(CalendarAdapter):
             entries = requests_to_send[offset:offset + 100]
 
             def read_batch():
-                # HTTP batch uses POST, but every enclosed request here is a
-                # GET. Quota errors arrive through callbacks, not execute().
-                # Refresh the entire batch on retry; never mix stale successes
-                # with reads from a later attempt.
-                observed = {}
-                batch = self.service.new_batch_http_request()
-                for index, (key, request) in enumerate(entries):
-                    def received(request_id, response, exception, key=key):
-                        observed[key] = (response, exception)
-                    batch.add(request, request_id=str(index), callback=received)
-                with preview_stage('calendar_identity_http_batch'):
-                    batch.execute()
-                errors = [error for _, error in observed.values() if error is not None]
-                # Fatal errors must win over transient ones in a partial batch.
-                fatal = [error for error in errors if not transient_error(error)
-                         and not self._was_already_deleted(error)]
-                if fatal:
-                    raise fatal[0]
-                for error in errors:
-                    if transient_error(error):
-                        raise error
-                return observed
+                return self._execute_read_batch(entries, 'calendar_identity_http_batch', allow_missing=True)
 
             with preview_stage('calendar_identity_batch_with_retries'):
                 observed = (retry_read(read_batch, reconnect=lambda: self.service._http.close())

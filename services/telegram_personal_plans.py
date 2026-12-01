@@ -312,7 +312,7 @@ class TelegramPersonalPlans:
             except ValueError as error:
                 return with_menu_button(self.app.reply(str(error)))
             start = plan.start
-            minutes = int((plan.end - plan.start).total_seconds() / 60) if duration else block.minutes
+            minutes = _duration_minutes(duration) if duration else block.minutes
         else:
             if not duration or WHEN.search(text):
                 return with_menu_button(self.app.reply(

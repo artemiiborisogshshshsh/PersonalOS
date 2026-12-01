@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
@@ -558,7 +558,55 @@ def test_stale_preparation_preview_does_not_retarget_other_event(tmp_path):
     assert calendar.writes == before
 
 
-def test_resize_resumes_after_provider_wrote_but_before_local_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize('change, reason', [
+    ('revision', 'ДЗ или его срок изменились'),
+    ('underway', 'Исходное время подготовки уже наступило'),
+])
+@pytest.mark.parametrize('phrase', [
+    'Измени длительность подготовки по ОС на 45 минут',
+    'Перенеси подготовку по ОС на 24 сентября в 18:30',
+])
+def test_homework_edit_does_not_retry_stale_write(tmp_path, monkeypatch, change, reason, phrase):
+    from copy import deepcopy
+    from services.published_plan_updates import PlanConflict
+    from tests.test_learning_calendar import operation, prepare_homework, setup
+    from tests.test_published_plan_updates import ProcessCrash
+
+    app, calendar, _, factory = setup(tmp_path)
+    lesson_id = prepare_homework(app, deadline=NOW.replace(day=26, hour=20))
+    block = next(block for block in operation(app).blocks if block.id.startswith('learning-prep:'))
+    remote = deepcopy(calendar.remote)
+    writes = list(calendar.writes)
+    update = calendar._update_event
+
+    def interrupt(*args, **kwargs):
+        raise ProcessCrash
+
+    monkeypatch.setattr(calendar, '_update_event', interrupt)
+    preview = app.handle_text('101', phrase)
+    with pytest.raises(ProcessCrash):
+        app.handle_callback('101', button_for(preview, 'hw_save'))
+    journal = operation(app).pending_plan_update
+    assert journal['homework_edit']['block_id'] == block.id
+    assert block.id in journal['attempted']
+    assert calendar.writes == writes
+
+    monkeypatch.setattr(calendar, '_update_event', update)
+    if change == 'revision':
+        app.learning.store.set_homework_duration(lesson_id, 55)
+    restarted = factory(tmp_path)
+    if change == 'underway':
+        restarted.now = lambda: block.start + timedelta(minutes=1)
+    with pytest.raises(PlanConflict, match=reason):
+        restarted.sync_learning()
+    assert calendar.remote == remote and calendar.writes == writes
+    assert operation(restarted).pending_plan_update == journal
+    assert restarted.learning.store.get_lesson(lesson_id)['duration_minutes'] == (
+        55 if change == 'revision' else 60)
+
+
+@pytest.mark.parametrize('change', [None, 'revision', 'underway'])
+def test_resize_resumes_after_provider_wrote_but_before_local_receipt(tmp_path, monkeypatch, change):
     from tests.test_learning_calendar import operation, prepare_homework, setup
     from tests.test_published_plan_updates import ProcessCrash
 
@@ -578,16 +626,50 @@ def test_resize_resumes_after_provider_wrote_but_before_local_receipt(tmp_path, 
     with pytest.raises(ProcessCrash):
         app.handle_callback('101', button_for(preview, 'hw_save'))
     assert len(calendar.writes) == writes + 1
-    assert operation(app).pending_plan_update.get('homework_duration_change')
+    assert operation(app).pending_plan_update.get('homework_edit')
     assert app.learning.store.get_lesson(lesson_id)['duration_minutes'] == 60
 
     monkeypatch.setattr(calendar, '_update_event', update)
+    if change == 'revision':
+        app.learning.store.set_homework_duration(lesson_id, 55)
     restarted = factory(tmp_path)
+    if change == 'underway':
+        restarted.now = lambda: block.start + timedelta(minutes=1)
     assert 'обновлён' in restarted.sync_learning()
     assert not operation(restarted).pending_plan_update
-    assert restarted.learning.store.get_lesson(lesson_id)['duration_minutes'] == 45
+    assert restarted.learning.store.get_lesson(lesson_id)['duration_minutes'] == (
+        55 if change == 'revision' else 45)
     assert operation(restarted).published_plan['rows'][block.id]['event_id'] == event_id
-    assert restarted.sync_learning() == ''
+    if change is None:
+        assert restarted.sync_learning() == ''
+    assert len(calendar.writes) == writes + 1
+
+
+def test_homework_move_keeps_elapsed_duration_across_clock_change(tmp_path):
+    from dataclasses import replace
+    from tests.test_learning_calendar import operation, prepare_homework, remote_for, setup
+
+    app, calendar, _, _ = setup(tmp_path)
+    prepare_homework(app, deadline=NOW.replace(year=2027, month=3, day=26, hour=20))
+    block = next(block for block in operation(app).blocks if block.id.startswith('learning-prep:'))
+    settings = app.profile.load()
+    settings.profile = replace(settings.profile, timezone='Asia/Jerusalem', planning_horizon_weeks=28)
+    settings.sleep_start = '05:00'
+    settings.sleep_end = settings.weekend_sleep_end = '10:00'
+    app.profile.save(settings)
+    writes = len(calendar.writes)
+
+    preview = app.handle_text('101', 'Перенеси подготовку по ОС на 26.03.2027 в 01:30 на 60 минут')
+    assert '01:30–03:30 · 60 мин.' in preview['text']
+    assert len(calendar.writes) == writes
+    response = app.handle_callback('101', button_for(preview, 'hw_save'))
+    assert 'стоит в Google Calendar' in response['text'], response
+
+    event = remote_for(app, calendar, block.id)
+    start = datetime.fromisoformat(event['start']['dateTime'])
+    end = datetime.fromisoformat(event['end']['dateTime'])
+    assert (start.hour, end.hour) == (1, 3)
+    assert end.astimezone(timezone.utc) - start.astimezone(timezone.utc) == timedelta(hours=1)
     assert len(calendar.writes) == writes + 1
 
 
@@ -636,7 +718,7 @@ def test_resize_recovery_after_estimate_commit_does_not_bump_revision_twice(tmp_
     with pytest.raises(ProcessCrash):
         app.handle_callback('101', button_for(preview, 'hw_save'))
     assert app.learning.store.get_lesson(lesson_id)['revision'] == revision + 1
-    assert operation(app).pending_plan_update.get('homework_duration_change')
+    assert operation(app).pending_plan_update.get('homework_edit')
     restarted = factory(tmp_path)
     assert 'обновлён' in restarted.sync_learning()
     assert restarted.learning.store.get_lesson(lesson_id)['revision'] == revision + 1

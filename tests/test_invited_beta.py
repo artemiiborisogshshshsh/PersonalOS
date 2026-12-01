@@ -313,6 +313,7 @@ def test_polling_routes_updates_and_continues_after_delivery_failure(tmp_path, m
         bot.invites.set_access(chat, True)
     polls, sent = [], []
     def get(url, params, **kwargs):
+        assert params['timeout'] == 2 and kwargs['timeout'] == (3, 5)
         polls.append(params)
         if len(polls) > 1:
             raise KeyboardInterrupt()
@@ -322,6 +323,7 @@ def test_polling_routes_updates_and_continues_after_delivery_failure(tmp_path, m
         sent.append(chat)
         if chat == '101':
             raise requests.RequestException('synthetic')
+    monkeypatch.setattr('services.invited_beta_runtime.requests.Session.get', staticmethod(get))
     monkeypatch.setattr('services.invited_beta_runtime.requests.get', get)
     monkeypatch.setattr(bot, 'send_message', send)
     with pytest.raises(KeyboardInterrupt):
@@ -341,6 +343,7 @@ def test_polling_does_not_replay_rejected_start_after_invitation(tmp_path, monke
                 raise KeyboardInterrupt()
             return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {
                 'ok': True, 'result': [envelope(7)]})
+        monkeypatch.setattr('services.invited_beta_runtime.requests.Session.get', staticmethod(get))
         monkeypatch.setattr('services.invited_beta_runtime.requests.get', get)
         monkeypatch.setattr(bot, 'send_message', lambda *args: None)
         with pytest.raises(KeyboardInterrupt):

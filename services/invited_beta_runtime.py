@@ -409,6 +409,7 @@ class InvitedBot(TelegramScheduleBot):
             self._bot_identity_provider = self._fetch_bot_identity
         self.bot_username()
         polling = DurablePolling(self, workers=workers, max_pending=max_pending, answer_callback=self.answer_callback)
+        transport = requests.Session()
         try:
             polling.start()
             self._maintenance_stop.clear()
@@ -418,16 +419,25 @@ class InvitedBot(TelegramScheduleBot):
             while True:
                 try:
                     capacity = polling.wait_capacity()
-                    response = requests.get(f'{self.base_url}/getUpdates', params={
-                        'timeout': 25, 'offset': polling.offset, 'limit': min(100, capacity),
+                    response = transport.get(f'{self.base_url}/getUpdates', params={
+                        'timeout': 2, 'offset': polling.offset, 'limit': min(100, capacity),
                         'allowed_updates': ['message', 'callback_query'],
-                    }, timeout=35)
+                    }, timeout=(3, 5))
                     response.raise_for_status()
                     payload = response.json()
                     if (not isinstance(payload, dict) or payload.get('ok') is not True
                             or not isinstance(payload.get('result'), list)):
                         raise ValueError('Polling unavailable')
+                    received = time.time()
+                    batch_at = time.monotonic()
                     for update in payload['result']:
+                        if self.identity(update) is not None:
+                            route = transport_route(update)
+                            sent = (update.get('message') or {}).get('date')
+                            if route in self.PREVIEW_COMMANDS and type(sent) is int:
+                                logging.getLogger('services.preview_timing').info(
+                                    'Telegram ingress route=%s sent_to_poll_ms=%d batch_wait_ms=%d',
+                                    route, round(1000 * (received - sent)), round(1000 * (time.monotonic() - batch_at)))
                         polling.accept(update)
                     if not self.release_delivery_stopped:
                         try:
@@ -459,6 +469,7 @@ class InvitedBot(TelegramScheduleBot):
         finally:
             # No timeout/cancellation claim: the enclosing instance lock remains
             # held until ALL workers and their external calls have returned.
+            transport.close()
             self._maintenance_stop.set()
             if self._maintenance_thread is not None:
                 self._maintenance_thread.join()
@@ -680,6 +691,9 @@ class DurablePolling:
                     entry['status'] = 'started'
                     self._save()
                 try:
+                    route = transport_route(entry['update'])
+                    if route in bot.PREVIEW_COMMANDS:
+                        record_transport(route, 'handler_start', accepted_at)
                     with measure_preview(entry['update']):
                         reply = bot._handle_locked(entry['update'], chat, directory, access, accepted_at=accepted_at)
                 except Exception:

@@ -405,6 +405,7 @@ def test_polling_accepts_second_page_while_first_user_blocked(tmp_path, monkeypa
             release.set()
             raise KeyboardInterrupt()
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'ok': True, 'result': result})
+    monkeypatch.setattr('services.invited_beta_runtime.requests.Session.get', staticmethod(get))
     monkeypatch.setattr('services.invited_beta_runtime.requests.get', get)
     try:
         with pytest.raises(KeyboardInterrupt):

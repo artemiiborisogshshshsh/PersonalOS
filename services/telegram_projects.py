@@ -209,7 +209,9 @@ class TelegramProjects:
             *local, *AdaptivePreparationService(settings.profile)._university_commitments(planned, start, end),
             *settings.sleep_commitments(start, end),
             *settings.routine_commitments(start, end, planned),
-            *CalendarAvailabilityService(self.app.adapter).hard_commitments(busy),
+            # The preview loads tutoring and its preparation separately.
+            *CalendarAvailabilityService(self.app.adapter).hard_commitments(
+                item for item in busy if item.calendar_id is not None),
         ]
         # Consolidate intersecting calendar/source reservations and round them
         # outwards to the scheduler's grid without moving any of the events.
@@ -275,11 +277,13 @@ class TelegramProjects:
                                'Попробуй другое время или длительность.')
         preparation = self._prep_slots(preview, lesson)
         timeline = '\n'.join(f'• {left:%d.%m %H:%M}–{right:%H:%M}' for left, right in preparation)
-        self.pending = (lesson, now + timedelta(minutes=10), zone.key, preparation)
+        self.pending = (lesson, now + timedelta(minutes=10), zone.key)
         message = (
             f'Онлайн-занятие · {lesson.student}\n{lesson.start:%d.%m.%Y %H:%M}–{lesson.end:%H:%M}'
-            + (f'\nПодготовка · {prep} мин.\n{timeline}' if prep else '')
-            + '\nПосле подтверждения занятие появится в общем плане бота. В Google Calendar записи не будет.'
+            + (f'\nПредложение по подготовке · {prep} мин.\n{timeline}' if prep else '')
+            + '\nПодтверждение закрепит время занятия в общем плане бота.'
+            + (' Время подготовки рассчитывается заново при проверке общего плана.' if prep else '')
+            + '\nВ Google Calendar записи не будет.'
         )
         return self._reply(message, [[
             {'text': 'Добавить в общий план', 'callback_data': 'projects:save:' + lesson.id},
@@ -296,7 +300,7 @@ class TelegramProjects:
             return self.text(PROJECT_CALLBACKS[data], '')
         if self.pending is None:
             return self._reply('Черновик устарел. Открой /tutoring заново.')
-        lesson, expiry, zone, preparation = self.pending
+        lesson, expiry, zone = self.pending
         if data == 'projects:cancel:' + lesson.id:
             self.pending = None
             return self._reply('Черновик занятия отменён.')
@@ -311,16 +315,16 @@ class TelegramProjects:
                 self.pending = None
                 return self._reply('Занятие уже добавлено в общий план.')
             preview = self._preview(lesson)
-            if (preview.status is not WeeklyPlanStatus.SELECTED
-                    or self._prep_slots(preview, lesson) != preparation):
+            if preview.status is not WeeklyPlanStatus.SELECTED:
                 self.pending = None
                 return self._reply('Занятость изменилась. Выбери подходящее время в /tutoring.')
             self.tutoring.upsert(lesson, confirmed=True)
         except Exception:
             return self._reply('Не удалось подтвердить занятие. Повтори проверку или открой /tutoring.')
         self.pending = None
-        summary = ('Занятие и подготовка добавлены в общий план.' if preparation
-                   else 'Занятие добавлено в общий план.')
+        summary = 'Занятие добавлено в общий план.'
+        if lesson.material_preparation_minutes:
+            summary += f' На подготовку учтено {lesson.material_preparation_minutes} мин. Её время может измениться.'
         return self._reply(summary, [
             [{'text': 'Общий план', 'callback_data': 'projects:plan'}],
         ])

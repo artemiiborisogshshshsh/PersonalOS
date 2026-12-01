@@ -2,6 +2,7 @@ from datetime import timedelta
 import re
 
 from services.invited_beta_runtime import InvitedBot
+from services.tutoring_service import TutoringMode, TutoringSession
 from services.user_project_store import UserProjectStore
 from services.user_tutoring_store import UserTutoringStore
 from tests.test_closed_beta_runtime import NOW, application, onboard
@@ -61,7 +62,8 @@ def test_tutoring_acceptance_rechecks_calendar_and_retry_has_no_duplicates(tmp_p
     onboard(app)
     draft = '/tutoring Лена | завтра в 17:00 | 45 | 30'
     proposal = app.handle_text('101', draft)
-    assert 'Подготовка · 30 мин.' in proposal['text'], proposal
+    assert 'Предложение по подготовке · 30 мин.' in proposal['text'], proposal
+    assert 'Время подготовки рассчитывается заново' in proposal['text']
     stale = add_button(proposal)
     store = UserTutoringStore(app.directory)
     assert not store.load()
@@ -75,13 +77,43 @@ def test_tutoring_acceptance_rechecks_calendar_and_retry_has_no_duplicates(tmp_p
     assert not store.load()
     calendar.remote.clear()
     token = add_button(app.handle_text('101', draft))
-    assert 'добавлены' in app.handle_callback('101', token)['text']
+    accepted = app.handle_callback('101', token)['text']
+    assert 'Занятие добавлено' in accepted and 'Её время может измениться' in accepted
     assert 'устарел' in app.handle_callback('101', token)['text']
     assert len(store.load()) == 1
     restarted = application(tmp_path, calendar)
     summary = restarted.handle_text('101', '/unified_plan')['text']
     assert 'Репетиторство: Лена' in summary and 'Материалы для Лена' in summary
     assert 'ОС (ЛК)' in summary
+    lesson = store.load()[0]
+    first = restarted.projects._prep_slots(restarted.projects._preview(), lesson)
+    calendar.remote['primary', 'later-busy'] = {
+        'id': 'later-busy', 'summary': 'Новая встреча',
+        'start': {'dateTime': first[0][0].isoformat()},
+        'end': {'dateTime': first[-1][1].isoformat()},
+    }
+    second = restarted.projects._prep_slots(restarted.projects._preview(), lesson)
+    assert first != second and store.load() == [lesson]
+    assert not calendar.writes
+
+
+def test_saved_tutoring_blocks_ordinary_study_preview_and_personal_create(tmp_path):
+    calendar = PersonalCalendar()
+    app = application(tmp_path, calendar)
+    onboard(app)
+    app.handle_text('101', '/weekly_preview')
+    initial = app.pending[2].blocks[0]
+    lesson = TutoringSession('reserved-review-test', 'Лена', initial.start, 45, TutoringMode.ONLINE)
+    UserTutoringStore(app.directory).upsert(lesson, confirmed=True)
+
+    app.handle_text('101', '/weekly_preview')
+    blocks = app.pending[2].blocks
+    assert blocks and all(block.end <= lesson.start or block.start >= lesson.end for block in blocks)
+    before = lesson.start
+    proposal = app.handle_text('101', f'Добавь личный план Сделать звонок {before:%d.%m.%Y} в {before:%H:%M} на 30 минут')
+    confirm = next(button['callback_data'] for row in proposal['buttons'] for button in row
+                   if button['callback_data'].startswith('personal:save:'))
+    assert 'Репетиторство: Лена' in app.handle_callback('101', confirm)['text']
     assert not calendar.writes
 
 

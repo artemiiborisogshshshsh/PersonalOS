@@ -1246,6 +1246,11 @@ class ClosedBetaApplication:
             return self.reply('Не удалось проверить настройки. Повтори /start; Calendar не изменялся.')
         return self.reply('Эта кнопка больше не поддерживается. Открой /weekly_preview.')
 
+    def planning_busy(self, start, end):
+        """Read shared Google occupancy plus confirmed local tutoring."""
+        availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
+        return availability.load(start, end, local_commitments=self.projects.tutoring.fixed_commitments())
+
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
                 check_calendar=True):
         self._input_signature_context = None
@@ -1595,8 +1600,7 @@ class ClosedBetaApplication:
             with preview_stage('calendar_availability'):
                 if not self._connected():
                     raise CalendarNotConnected()
-                availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                busy = availability.load(now, settings.profile.planning_horizon_end(now))
+                busy = self.planning_busy(now, horizon_end)
         else:
             busy = []
         self._input_signature_context = (signature, alternatives)
@@ -1843,7 +1847,7 @@ class ClosedBetaApplication:
             for block in operation.blocks:
                 if any((event.calendar_id, event.event_id) not in owned_ids and event.start < block.end and event.end > block.start
                        for event in busy):
-                    return self.reply('В Calendar появился конфликт. Запись остановлена; открой /weekly_preview.')
+                    return self.reply('Появилось пересечение с другим событием. Запись остановлена; открой /weekly_preview.')
             # Journal precedes ALL writes, including classes, for restart safety.
             operation.projection_pending = True
             self.operations.save(operation)

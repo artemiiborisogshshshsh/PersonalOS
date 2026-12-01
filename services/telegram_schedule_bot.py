@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -20,6 +21,9 @@ from services.university_schedule_source import (
     fetch_university_schedule,
 )
 from services.update_all_workflow import UpdateAllBlocked, _failure_diagnostic
+
+
+message_transport = ContextVar('message_transport', default=requests)
 
 
 @dataclass
@@ -572,7 +576,7 @@ class TelegramScheduleBot:
             # action. Long status reports intentionally have no keyboard.
             if buttons and index == len(chunks) - 1:
                 payload['reply_markup'] = {'inline_keyboard': style_inline_keyboard(buttons)}
-            response = requests.post(
+            response = message_transport.get().post(
                 f'{self.base_url}/sendMessage',
                 json=payload,
                 timeout=10,

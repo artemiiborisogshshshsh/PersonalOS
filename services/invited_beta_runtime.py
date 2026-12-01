@@ -16,9 +16,9 @@ from uuid import uuid4
 
 import requests
 
-from services.preview_timing import measure_preview, preview_buttons, record_transport, transport_route
+from services.preview_timing import measure_preview, preview_stage, preview_buttons, record_transport, transport_route
 from services.closed_beta_runtime import ClosedBetaApplication
-from services.telegram_schedule_bot import TelegramScheduleBot
+from services.telegram_schedule_bot import TelegramScheduleBot, message_transport
 from services.tpu_preview_cache import tpu_background_wave
 from services.telegram_voice_transcription import (
     DAILY_LIMIT, VoiceFailure, VoiceQuotaExhausted, groq_free_api_key, transcribe_voice, valid_voice,
@@ -255,7 +255,8 @@ class InvitedBot(TelegramScheduleBot):
                                  and not (directory / 'interrupted_update.json').exists())
         if preview_requested and can_preview:
             try:
-                self.send_message(chat_id, self.PREVIEW_ACK)
+                with preview_stage('ack'):
+                    self.send_message(chat_id, self.PREVIEW_ACK)
                 record_transport(transport_route(update), 'preview_message', accepted_at)
             except requests.RequestException:
                 pass
@@ -646,6 +647,14 @@ class DurablePolling:
             done.set()
 
     def _worker(self):
+        with requests.Session() as session:
+            token = message_transport.set(session)
+            try:
+                self._consume_entries()
+            finally:
+                message_transport.reset(token)
+
+    def _consume_entries(self):
         while True:
             with self.condition:
                 while True:

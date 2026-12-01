@@ -1402,6 +1402,7 @@ class PublishedPlanUpdates:
             detail = str(error) if isinstance(error, PlanConflict) else 'Проверка не завершена. Повтори /update_schedule.'
             return self.app.reply(detail + ' Google Calendar не изменён.')
 
+    @preview_stage('plan_render')
     def _replacement_plan_card(self, operation, payload, now, timezone, events, conflict=None):
         candidate = DraftOperationStore._deserialize(payload['operation'])
         selected = []

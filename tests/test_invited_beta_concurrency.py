@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from services.invited_beta_runtime import DurablePolling, InvitedBot, atomic_json
+from services.invited_beta_runtime import DurablePolling, Invitations, InvitedBot, atomic_json
+from services.user_registry import UserRegistryStore
 from tests.test_invited_beta import envelope, setup, onboard
 from tests.test_closed_beta_runtime import confirmation
 
@@ -27,6 +28,133 @@ def harness(tmp_path, handler=None, workers=2, max_pending=8):
 
 def wait(event):
     assert event.wait(5), 'worker did not reach controlled signal'
+
+
+def test_callback_receipt_is_durable_private_and_independent_of_handler(tmp_path, monkeypatch):
+    bot, _, calls, sent = harness(tmp_path)
+    receipts = []
+    answering, release_ack, delivered = (threading.Event() for _ in range(3))
+
+    def post(url, *, json, timeout):
+        receipts.append((url.rsplit('/', 1)[1], json, timeout))
+        answering.set()
+        wait(release_ack)
+        raise ConnectionError('slow or expired receipt')
+
+    monkeypatch.setattr('services.telegram_schedule_bot.requests.post', post)
+    bot.send_message = lambda chat, text, buttons=None: (sent.append((chat, text)), delivered.set())
+    polling = DurablePolling(bot, workers=1, answer_callback=bot.answer_callback)
+    polling.start()
+    try:
+        with bot.invites.locked('101'):
+            assert not polling.accept(envelope(1, data='spoofed', sender='202'))
+            assert not polling.accept(envelope(2, data='group', kind='group'))
+            assert not polling.accept(envelope(3, chat='303', data='uninvited'))
+            update = envelope(4, data='choice')
+            assert polling.accept(update)
+            assert not polling.accept(update)
+            wait(answering)
+            saved = json.loads(polling.path.read_text())
+            assert saved['offset'] == 5 and saved['entries'][0]['status'] == 'queued'
+            assert calls == []
+        wait(delivered)  # Even a hanging receipt cannot block the handler or its reply.
+    finally:
+        release_ack.set()
+        polling.close()
+    assert receipts == [('answerCallbackQuery', {'callback_query_id': '4'}, (1, 2))]
+    assert calls == sent == [('101', 'choice')]
+
+
+def test_callback_receipt_skips_previous_invitation_generation(tmp_path):
+    bot, _, calls, _ = harness(tmp_path)
+    receipts, current = [], threading.Event()
+
+    def answer(query_id):
+        receipts.append(query_id)
+        current.set()
+
+    polling = DurablePolling(bot, workers=1, answer_callback=answer)
+    assert polling.accept(envelope(1, data='old'))
+    bot.invites.set_access('101', False)
+    assert not polling.accept(envelope(2, data='revoked'))
+    bot.invites.set_access('101', True)
+    assert polling.accept(envelope(3, data='current'))
+    polling.start()
+    try:
+        wait(current)
+    finally:
+        polling.close()
+    assert receipts == ['3']
+    assert calls == [('101', 'current')]
+
+
+def test_telegram_retry_after_pauses_only_receipts_and_delivery_metrics_are_private(tmp_path, monkeypatch, caplog):
+    bot, _, calls, _ = harness(tmp_path)
+    receipts = []
+    started, release, resumed = (threading.Event() for _ in range(3))
+    now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr('services.invited_beta_runtime.time', clock)
+    monkeypatch.setattr('services.preview_timing.monotonic', clock.monotonic)
+    caplog.set_level('INFO', logger='services.preview_timing')
+
+    def post(url, *, json, timeout):
+        receipts.append(json['callback_query_id'])
+        if len(receipts) == 1:
+            started.set()
+            wait(release)
+            return SimpleNamespace(status_code=429, json=lambda: {'parameters': {'retry_after': 6}})
+        resumed.set()
+        return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {'ok': True})
+
+    monkeypatch.setattr('services.telegram_schedule_bot.requests.post', post)
+    polling = DurablePolling(bot, workers=1, answer_callback=bot.answer_callback)
+    polling.start()
+    try:
+        assert polling.accept(envelope(1, data='private-draft-id'))
+        wait(started)
+        assert polling.accept(envelope(2, data='private-draft-id'))
+        release.set()
+        with polling.condition:
+            assert polling.condition.wait_for(lambda: polling.callback_retry_at == 106, timeout=5)
+        now[0] = 105
+        assert polling.accept(envelope(3, data='private-draft-id'))
+        now[0] = 106
+        assert polling.accept(envelope(4, data='main:plan'))
+        wait(resumed)
+    finally:
+        release.set()
+        polling.close()
+    assert receipts == ['1', '4']
+    assert [value for _, value in calls] == ['private-draft-id'] * 3 + ['main:plan']
+    assert 'private-draft-id' not in caplog.text
+    assert 'route=main:plan stage=callback_ack since_accept_ms=0' in caplog.text
+    assert 'route=main:plan stage=preview_message since_accept_ms=0' in caplog.text
+    assert 'route=main:plan stage=reply_delivered since_accept_ms=0' in caplog.text
+    assert 'route=callback stage=callback_ack' not in caplog.text
+
+
+def test_background_skips_busy_and_queued_users_then_revisits_them(tmp_path):
+    bot, polling, _, _ = harness(tmp_path)
+    ticks = []
+    for chat in ('101', '202'):
+        directory = bot.invites.directory(chat)
+        UserRegistryStore(directory / 'state' / 'users_registry.json').get_or_create(chat)
+    bot.application_factory = lambda directory, chat, adapter: SimpleNamespace(
+        background_tick=lambda *args: ticks.append(chat), handle_text=lambda *args: None)
+
+    # An independent operator process may hold the file lock while our RLock is free.
+    with Invitations(tmp_path).locked('101'):
+        bot.run_learning_tick(polling.has_pending)
+    assert ticks == ['202']
+
+    polling.accept(envelope(1, text='queued'))
+    bot.run_learning_tick(polling.has_pending)
+    assert ticks == ['202', '202']
+    polling.start()
+    polling.close()
+    bot.run_learning_tick(polling.has_pending)
+    assert sorted(ticks[2:]) == ['101', '202']
 
 
 def test_blocked_user_fifo_independent_user_and_duplicate(tmp_path):
@@ -82,7 +210,8 @@ def test_bounded_backlog_backpressures_acceptance_without_acknowledging(tmp_path
     assert accepted.is_set()
 
 
-def test_queued_restart_and_denied_offset_are_durable(tmp_path):
+def test_queued_restart_and_denied_offset_are_durable(tmp_path, caplog):
+    caplog.set_level('INFO', logger='services.preview_timing')
     bot, polling, calls, sent = harness(tmp_path)
     assert polling.accept(envelope(1))
     assert not polling.accept(envelope(2, '303'))
@@ -94,6 +223,7 @@ def test_queued_restart_and_denied_offset_are_durable(tmp_path):
     assert calls == [('101', '/start')]
     assert not bot.invites.directory('303').exists()
     assert json.loads(restarted.path.read_text())['entries'] == []
+    assert 'route=message stage=reply_delivered since_accept_ms=unknown' in caplog.text
 
 
 @pytest.mark.parametrize('status', ['started', 'completed'])

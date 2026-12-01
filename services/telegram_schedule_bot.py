@@ -549,6 +549,20 @@ class TelegramScheduleBot:
             chunks.append(remaining)
         return chunks
 
+    def answer_callback(self, query_id: str):
+        """Dismiss the button spinner, or return Telegram's requested pause in seconds."""
+        response = requests.post(f'{self.base_url}/answerCallbackQuery',
+                                 json={'callback_query_id': query_id}, timeout=(1, 2))
+        if response.status_code == 429:
+            try:
+                retry_after = response.json()['parameters']['retry_after']
+            except (KeyError, TypeError, ValueError):
+                retry_after = None
+            return retry_after if type(retry_after) is int and retry_after > 0 else 1
+        response.raise_for_status()
+        if response.json().get('ok') is not True:
+            raise RuntimeError('Telegram callback receipt was rejected')
+
     def send_message(self, chat_id: Any, text: str, buttons: Optional[list] = None):
         chunks = self._message_chunks(text)
         receipt = None

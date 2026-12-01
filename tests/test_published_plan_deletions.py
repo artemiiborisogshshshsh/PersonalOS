@@ -1,6 +1,7 @@
 """Explicit source review and guarded deletion, no live providers."""
 from copy import deepcopy
 from datetime import timedelta
+from unittest.mock import Mock
 
 import pytest
 
@@ -95,6 +96,77 @@ def test_disappearance_requires_review_and_confirmation_then_repeat_is_inert(tmp
     writes = list(calendar.writes)
     app.handle_text('101', '/weekly_preview')
     assert calendar.writes == writes
+
+
+def exact_pairs_reader(calendar):
+    read_uid, read_id = calendar.get_event_by_uid, calendar.get_event_by_id
+
+    def read(calendar_id, identities):
+        return {uid: (read_uid(calendar_id, uid), read_id(calendar_id, event_id) if event_id else None)
+                for uid, event_id in identities.items()}
+
+    return read
+
+
+def test_confirmed_deletion_batches_each_full_check(tmp_path, monkeypatch):
+    app, calendar, content, _ = setup(tmp_path)
+    content['ics'] = OTHER
+    token = confirmation(app.handle_text('101', '/review_missing'))
+    operation = next(iter(app.operations.load_all().values()))
+    targets = app.pending[3]['rows']
+    identities = {uid: row['event_id'] if uid in targets else None
+                  for uid, row in operation.published_plan['rows'].items()}
+    batch = Mock(wraps=exact_pairs_reader(calendar))
+    uid_reads = Mock(wraps=calendar.get_event_by_uid)
+    id_reads = Mock(wraps=calendar.get_event_by_id)
+    monkeypatch.setattr(calendar, 'get_event_pairs', batch, raising=False)
+    monkeypatch.setattr(calendar, 'get_event_by_uid', uid_reads)
+    monkeypatch.setattr(calendar, 'get_event_by_id', id_reads)
+
+    assert 'Удаление проверено' in app.handle_callback('101', token)['text']
+    assert batch.call_count == 4  # Preflight, each of the two deletes, final validation.
+    assert all(call.args == (operation.published_plan['calendar_id'], identities) for call in batch.call_args_list)
+    assert (uid_reads.call_count, id_reads.call_count) == (4, 6)
+    assert len([row for row in calendar.writes if row[0] == 'delete']) == 2
+
+
+@pytest.mark.parametrize('fault', ['incomplete_batch', 'reappeared_deletion', 'retained_etag', 'target_id'])
+def test_fresh_deletion_batch_blocks_second_write_on_conflict(tmp_path, monkeypatch, fault):
+    app, calendar, content, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    base = operation.published_plan
+    deleted_uid, deleted_row = next((uid, row) for uid, row in base['rows'].items()
+                                    if row['kind'] == 'preparation' and 'other-class' in row['data']['system_source_event_id'])
+    old_event = calendar.remote.pop((base['calendar_id'], deleted_row['event_id']))
+    review = app.handle_text('101', '/review_calendar')
+    assert 'Ручные изменения приняты' in app.handle_callback('101', confirmation(review))['text']
+    content['ics'] = OTHER
+    token = confirmation(app.handle_text('101', '/review_missing'))
+    targets = app.pending[3]['rows']
+    retained_uid, = base['rows'].keys() - targets.keys() - {deleted_uid}
+    read_pairs = exact_pairs_reader(calendar)
+
+    def read(calendar_id, identities, **kwargs):
+        assert identities[deleted_uid] == deleted_row['event_id']
+        assert identities[retained_uid] is None
+        pairs = read_pairs(calendar_id, identities, **kwargs)
+        if any(action == 'delete' for action, _ in calendar.writes):
+            if fault == 'incomplete_batch':
+                del pairs[retained_uid]
+            elif fault == 'reappeared_deletion':
+                pairs[deleted_uid] = (None, old_event)
+            elif fault == 'retained_etag':
+                pairs[retained_uid][0]['etag'] = 'manual'
+            else:
+                remaining_uid = next(uid for uid in targets if pairs[uid][0])
+                pairs[remaining_uid][1]['id'] = 'different-event'
+        return pairs
+
+    monkeypatch.setattr(calendar, 'get_event_pairs', read, raising=False)
+    assert 'Удаление не завершено' in app.handle_callback('101', token)['text']
+    assert len([row for row in calendar.writes if row[0] == 'delete']) == 1
+    pending = app.operations.load(operation.id).pending_plan_update
+    assert pending['attempted'] == pending['deleted'] and len(pending['deleted']) == 1
 
 
 def test_explicit_source_cancellation_also_requires_review(tmp_path):
@@ -308,8 +380,11 @@ def test_real_invited_main_missing_review_confirm_and_repeat(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('replacement', [False, True])
-def test_completed_delete_tombstone_resumes_without_second_delete(tmp_path, replacement):
+@pytest.mark.parametrize('batched', [False, True])
+def test_completed_delete_tombstone_resumes_without_second_delete(tmp_path, monkeypatch, replacement, batched):
     app, calendar, content, factory = setup(tmp_path)
+    if batched:
+        monkeypatch.setattr(calendar, 'get_event_pairs', exact_pairs_reader(calendar), raising=False)
     content['ics'] = OTHER
     token = confirmation(app.handle_text('101', '/review_missing'))
     before = deepcopy(calendar.remote)

@@ -4,8 +4,13 @@ Handles scheduling of events, tasks, and activities based on constraints and sco
 """
 
 from __future__ import annotations
+from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import cached_property
+from operator import attrgetter
 from typing import List, Optional, Set, Dict, Any, Protocol, Callable, Tuple
 from enum import Enum
 import heapq
@@ -90,6 +95,10 @@ class Schedule:
     generated_at: datetime = field(default_factory=datetime.now)
     generator_version: str = "1.0"
 
+    def _placement_facts(self) -> _PlacementFacts:
+        facts = _active_placement.get()
+        return facts if facts is not None and facts.schedule is self else _PlacementFacts(self)
+
     def get_item(self, item_id: str) -> Optional[PlanningItem]:
         """Get an item by ID."""
         return self.items.get(item_id)
@@ -102,6 +111,68 @@ class Schedule:
     def get_unscheduled_items(self) -> List[PlanningItem]:
         """Get items that could not be scheduled."""
         return self.unscheduled_items
+
+
+class _PlacementFacts:
+    """Read-only calculations shared by candidate windows with identical occupied slots."""
+
+    def __init__(self, schedule: Schedule):
+        self.schedule = schedule
+
+    @cached_property
+    def preparation_spans(self):
+        spans = {}
+        for slot in self.schedule.slots:
+            item = self.schedule.get_item(slot.scheduled_item_id)
+            if not slot.scheduled_item_id or item is None or not item.metadata.get('is_preparation'):
+                continue
+            start, end = spans.get(slot.scheduled_item_id, (slot.start, slot.end))
+            spans[slot.scheduled_item_id] = min(start, slot.start), max(end, slot.end)
+        return spans.values()
+
+    @cached_property
+    def flexible_minutes(self):
+        return sum(
+            slot.duration_minutes for slot in self.schedule.slots
+            if slot.scheduled_item_id is not None
+            and (item := self.schedule.get_item(slot.scheduled_item_id)) is not None
+            and item.flexible and not item.metadata.get('capacity_exempt')
+        )
+
+    @cached_property
+    def by_start(self):
+        return sorted(self.schedule.slots, key=attrgetter('start'))
+
+    @cached_property
+    def by_end(self):
+        # Traversing backwards preserves insertion order for equal ends.
+        return sorted(reversed(self.schedule.slots), key=attrgetter('end'))
+
+    def before(self, instant):
+        if _active_placement.get() is not self:
+            return sorted((s for s in self.schedule.slots if s.end <= instant), key=attrgetter('end'), reverse=True)
+        ordered = self.by_end
+        index = bisect_right(ordered, instant, key=attrgetter('end'))
+        return (ordered[i] for i in range(index - 1, -1, -1))
+
+    def after(self, instant):
+        if _active_placement.get() is not self:
+            return sorted((s for s in self.schedule.slots if s.start >= instant), key=attrgetter('start'))
+        ordered = self.by_start
+        index = bisect_left(ordered, instant, key=attrgetter('start'))
+        return (ordered[i] for i in range(index, len(ordered)))
+
+
+_active_placement: ContextVar[Optional[_PlacementFacts]] = ContextVar('active_placement', default=None)
+
+
+@contextmanager
+def _scan_occupied_slots(schedule: Schedule):
+    token = _active_placement.set(_PlacementFacts(schedule))
+    try:
+        yield
+    finally:
+        _active_placement.reset(token)
 
 
 class Constraint(Protocol):
@@ -174,6 +245,8 @@ class ResourceConstraint:
     """Constraint that prevents scheduling conflicts for required resources."""
     def evaluate(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Check if required resources are available during the slot."""
+        if not item.required_resources:
+            return 0.0
         # Check for conflicts with already scheduled items
         for scheduled_slot in schedule.slots:
             if scheduled_slot.scheduled_item_id is None:
@@ -358,12 +431,8 @@ class MaxContinuousWorkConstraint:
         current_time = slot.start
 
         # Look backwards for adjacent deep-work fragments.
-        earlier_slots = sorted(
-            (item_slot for item_slot in schedule.slots if item_slot.end <= slot.start),
-            key=lambda item_slot: item_slot.end,
-            reverse=True,
-        )
-        for s in earlier_slots:
+        facts = schedule._placement_facts()
+        for s in facts.before(slot.start):
             if current_time - s.end >= timedelta(minutes=self.min_break_minutes):
                 break
 
@@ -390,11 +459,7 @@ class MaxContinuousWorkConstraint:
         current_time = slot.end
 
         # Look forwards for adjacent deep-work fragments.
-        later_slots = sorted(
-            (item_slot for item_slot in schedule.slots if item_slot.start >= slot.end),
-            key=lambda item_slot: item_slot.start,
-        )
-        for s in later_slots:
+        for s in facts.after(slot.end):
             if s.start - current_time >= timedelta(minutes=self.min_break_minutes):
                 break
 
@@ -439,18 +504,8 @@ class PreparationBreakConstraint:
     def evaluate(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         if not item.metadata.get('is_preparation', False):
             return 0.0
-        spans: Dict[str, Tuple[datetime, datetime]] = {}
-        for scheduled in schedule.slots:
-            scheduled_id = scheduled.scheduled_item_id
-            if not scheduled_id:
-                continue
-            other = schedule.get_item(scheduled_id)
-            if other is None or not other.metadata.get('is_preparation', False):
-                continue
-            start, end = spans.get(scheduled_id, (scheduled.start, scheduled.end))
-            spans[scheduled_id] = (min(start, scheduled.start), max(end, scheduled.end))
         required_break = timedelta(minutes=self.break_minutes)
-        for other_start, other_end in spans.values():
+        for other_start, other_end in schedule._placement_facts().preparation_spans:
             if slot.end <= other_start and other_start - slot.end < required_break:
                 return float('-inf')
             if other_end <= slot.start and slot.start - other_end < required_break:
@@ -548,37 +603,7 @@ class WeeklyCapacityConstraint:
         if not item.flexible or item.metadata.get('capacity_exempt', False):
             return 0.0
 
-        def flexible_scheduled_minutes() -> int:
-            return sum(
-                scheduled_slot.duration_minutes
-                for scheduled_slot in schedule.slots
-                if scheduled_slot.scheduled_item_id is not None
-                and schedule.items.get(scheduled_slot.scheduled_item_id) is not None
-                and schedule.items[scheduled_slot.scheduled_item_id].flexible
-                and not schedule.items[scheduled_slot.scheduled_item_id].metadata.get(
-                    'capacity_exempt', False
-                )
-            )
-
-        # If we don't have a capacity reference, fall back to default behavior
-        if self.weekly_capacity is None:
-            # Calculate total scheduled time if this item is added
-            current_scheduled_minutes = flexible_scheduled_minutes()
-
-            # Add the duration of the current item being considered
-            item_duration = item.duration_minutes if item.duration_minutes > 0 else slot.duration_minutes
-            total_scheduled_if_added = current_scheduled_minutes + item_duration
-
-            # Use a default limit of 40 hours per week
-            weekly_limit_minutes = 40 * 60  # 40 hours per week as default
-
-            if total_scheduled_if_added > weekly_limit_minutes:
-                return float('-inf')  # Hard constraint: would exceed weekly capacity
-
-            return 0.0
-
-        # Calculate total scheduled time if this item is added
-        current_scheduled_minutes = flexible_scheduled_minutes()
+        current_scheduled_minutes = schedule._placement_facts().flexible_minutes
 
         # Add the duration of the current item being considered
         # For multi-slot items, we need to consider the actual duration
@@ -586,7 +611,7 @@ class WeeklyCapacityConstraint:
         total_scheduled_if_added = current_scheduled_minutes + item_duration
 
         # Check against the weekly capacity from the model
-        available_capacity = self.weekly_capacity.available_capacity
+        available_capacity = self.weekly_capacity.available_capacity if self.weekly_capacity is not None else 40 * 60
 
         # If adding this item would exceed available capacity, reject it
         if total_scheduled_if_added > available_capacity:
@@ -667,32 +692,21 @@ class PlanningEngine:
 
     def _score_gap_minimization(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Score based on minimizing gaps in schedule."""
-        # Prefer slots that minimize gaps between scheduled items
-        gap_score = 0.0
-
-        # Check gap before this slot
-        before_gap = float('inf')
-        for s in schedule.slots:
-            if s.end <= slot.start and s.scheduled_item_id is not None:
-                gap = (slot.start - s.end).total_seconds() / 60  # minutes
-                if gap < before_gap:
-                    before_gap = gap
-
-        # Check gap after this slot
-        after_gap = float('inf')
-        for s in schedule.slots:
-            if s.start >= slot.end and s.scheduled_item_id is not None:
-                gap = (s.start - slot.end).total_seconds() / 60  # minutes
-                if gap < after_gap:
-                    after_gap = gap
-
-        # Score negatively for large gaps (we want to minimize them)
-        max_gap = max(before_gap if before_gap != float('inf') else 0,
-                      after_gap if after_gap != float('inf') else 0)
-        if max_gap > 0:
-            gap_score = -min(max_gap / 120, 1.0)  # Max penalty of 1 point for gaps > 2 hours
-
-        return gap_score
+        facts = schedule._placement_facts()
+        if _active_placement.get() is facts:
+            # The greedy search uses a grid in one time zone.
+            previous = next((s for s in facts.before(slot.start) if s.scheduled_item_id is not None), None)
+            following = next((s for s in facts.after(slot.end) if s.scheduled_item_id is not None), None)
+            before_gap = (slot.start - previous.end).total_seconds() / 60 if previous else 0
+            after_gap = (following.start - slot.end).total_seconds() / 60 if following else 0
+        else:
+            # Edited schedules may mix zones across DST. Compare elapsed gaps directly.
+            before_gap = min(((slot.start - s.end).total_seconds() / 60 for s in schedule.slots
+                              if s.scheduled_item_id is not None and s.end <= slot.start), default=0)
+            after_gap = min(((s.start - slot.end).total_seconds() / 60 for s in schedule.slots
+                             if s.scheduled_item_id is not None and s.start >= slot.end), default=0)
+        max_gap = max(before_gap, after_gap)
+        return -min(max_gap / 120, 1.0) if max_gap > 0 else 0.0
 
     def _score_compactness(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Score based on keeping schedule compact."""
@@ -1431,41 +1445,41 @@ class PlanningEngine:
             # Calculate how many slots we need for this item
             slots_needed = max(1, (item.duration_minutes + granularity_minutes - 1) // granularity_minutes)
 
-            # Try each possible starting slot
-            for start_slot_idx in range(len(all_slots) - slots_needed + 1):
-                # Check if we have enough consecutive free slots starting from start_slot_idx
-                free_slots = True
-                for i in range(slots_needed):
-                    if all_slots[start_slot_idx + i].scheduled_item_id is not None:
-                        free_slots = False
-                        break
+            with _scan_occupied_slots(schedule):
+                # Try each possible starting slot
+                for start_slot_idx in range(len(all_slots) - slots_needed + 1):
+                    # Check if we have enough consecutive free slots starting from start_slot_idx
+                    free_slots = True
+                    for i in range(slots_needed):
+                        if all_slots[start_slot_idx + i].scheduled_item_id is not None:
+                            free_slots = False
+                            break
 
-                if not free_slots:
-                    continue
+                    if not free_slots:
+                        continue
 
-                # We have a valid placement - create a virtual slot representing the combined time period
-                start_slot = all_slots[start_slot_idx]
-                end_slot = all_slots[start_slot_idx + slots_needed - 1]
+                    # We have a valid placement - create a virtual slot representing the combined time period
+                    start_slot = all_slots[start_slot_idx]
+                    end_slot = all_slots[start_slot_idx + slots_needed - 1]
 
-                # Create a combined slot for evaluation purposes
-                combined_slot = TimeSlot(
-                    start=start_slot.start,
-                    end=end_slot.end
-                )
+                    # Create a combined slot for evaluation purposes
+                    combined_slot = TimeSlot(
+                        start=start_slot.start,
+                        end=end_slot.end
+                    )
 
-                # Evaluate this placement for the item
-                score = self.evaluate_item_slot(item, combined_slot, schedule)
+                    # Evaluate this placement for the item
+                    score = self.evaluate_item_slot(item, combined_slot, schedule)
 
-                # Add a small bonus for tighter packing (less wasted space at the end)
-                wasted_minutes = (slots_needed * granularity_minutes) - item.duration_minutes
-                if wasted_minutes > 0:
-                    # Small penalty for wasted space (encourages better fit)
-                    score -= wasted_minutes / 60  # Convert to hours for penalty scale
+                    # Add a small bonus for tighter packing (less wasted space at the end)
+                    wasted_minutes = (slots_needed * granularity_minutes) - item.duration_minutes
+                    if wasted_minutes > 0:
+                        # Small penalty for wasted space (encourages better fit)
+                        score -= wasted_minutes / 60  # Convert to hours for penalty scale
 
-                if score > best_score:
-                    best_score = score
-                    best_placement = (start_slot_idx, start_slot_idx + slots_needed, score)
-
+                    if score > best_score:
+                        best_score = score
+                        best_placement = (start_slot_idx, start_slot_idx + slots_needed, score)
             # If we found a valid placement, schedule the item
             if best_placement and best_score != float('-inf'):
                 start_idx, end_idx, score = best_placement
@@ -1729,8 +1743,10 @@ class PlanningEngine:
         # Evaluate all scoring functions (soft preferences)
         for scoring_func in self.scoring_functions:
             score = scoring_func(item, slot, schedule)
-            # Get function name for breakdown
-            func_name = getattr(scoring_func, '__name__', str(scoring_func))
+            try:
+                func_name = scoring_func.__name__
+            except AttributeError:
+                func_name = str(scoring_func)
             slot.score_breakdown[func_name] = score
             total_score += score
 

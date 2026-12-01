@@ -1,4 +1,4 @@
-"""Collect timings for one Telegram preview without logging user data."""
+"""Telegram delivery and preview timings without user data."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
@@ -8,16 +8,32 @@ from time import monotonic, time
 
 logger = logging.getLogger(__name__)
 stages = ContextVar('preview_stages', default=None)
-commands = {'/weekly_preview', '/update_schedule'}
+preview_commands = {'/weekly_preview', '/update_schedule', '/preparations', '/update_all'}
+preview_buttons = {'main:plan', 'nt:plan', 'manage:preview'}
+
+
+def transport_route(update):
+    """Log only fixed action names; other callback data and message text are private."""
+    callback = update.get('callback_query')
+    if callback:
+        data = callback.get('data')
+        return data if isinstance(data, str) and data in preview_buttons else 'callback'
+    text = (update.get('message') or {}).get('text')
+    words = text.split(maxsplit=1) if isinstance(text, str) else []
+    command = words[0].split('@', 1)[0] if words else ''
+    return command if command in preview_commands else 'message'
+
+
+def record_transport(route, stage, accepted_at):
+    elapsed = 'unknown' if accepted_at is None else round((monotonic() - accepted_at) * 1000)
+    logger.info('Telegram delivery route=%s stage=%s since_accept_ms=%s', route, stage, elapsed)
 
 
 @contextmanager
 def measure_preview(update):
     message = update.get('message') or {}
-    text = message.get('text')
-    words = text.split(maxsplit=1) if isinstance(text, str) else []
-    command = words[0].split('@', 1)[0] if words else ''
-    if command not in commands:
+    command = transport_route(update)
+    if command not in preview_commands and command not in preview_buttons:
         yield
         return
 

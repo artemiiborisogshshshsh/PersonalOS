@@ -45,9 +45,11 @@ class CalendarAvailabilityService:
             name.casefold() for name in excluded_calendar_names
         }
 
-    def load(self, start: datetime, end: datetime) -> List[CalendarBusyEvent]:
+    def load(self, start: datetime, end: datetime, *, calendars=None) -> List[CalendarBusyEvent]:
         result: List[CalendarBusyEvent] = []
-        for calendar in self.calendar_adapter.list_visible_calendars():
+        if calendars is None:
+            calendars = self.calendar_adapter.list_visible_calendars()
+        for calendar in calendars:
             calendar_id = calendar.get('id')
             calendar_name = calendar.get('summary', '')
             if not calendar_id:

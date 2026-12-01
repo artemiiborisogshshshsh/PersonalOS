@@ -9,13 +9,16 @@ feed only in memory immediately before downloading it.
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from copy import deepcopy
-from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event, Lock
 from typing import Iterable
 from urllib.parse import parse_qs, urljoin, urlparse
 import re
@@ -45,6 +48,10 @@ _GROUP_PAGE_PATTERN = re.compile(r'^/gruppa_\d+/\d+/\d+/view\.html$')
 _MARKDOWN_LINK_PATTERN = re.compile(r'^\[[^\]]*\]\((https?://[^)]+)\)$')
 _HTTP_URL_PATTERN = re.compile(r'https?://[^\s\"\'<>]+')
 logger = logging.getLogger(__name__)
+# Shared by previews, background checks and direct imports in this process.
+_MAX_PAIRS = 2
+_export_pairs = BoundedSemaphore(_MAX_PAIRS)
+_week_downloads = ThreadPoolExecutor(max_workers=2 * _MAX_PAIRS, thread_name_prefix='tpu-week')
 
 
 def _error_chain(error):
@@ -488,6 +495,76 @@ def _normalize_tpu_schedule_file(
     return save_university_schedule(calendar.to_ical(), path, source_url)
 
 
+def _fetch_export_week(page, label, timeout_seconds, session=None):
+    # The worker owns its staging path even if its caller has already timed out.
+    with TemporaryDirectory(prefix='tpu-week-') as directory:
+        staged = Path(directory) / 'schedule.ics'
+        with (nullcontext(session) if session is not None else _TpuSession()) as client:
+            ical_url = discover_tpu_ical_url(page, timeout_seconds, client, 2, label)
+            with _diagnostic_stage('ics_fetch', label):
+                fetch_university_schedule(ical_url, staged, timeout_seconds,
+                                          session=client, allow_empty=True)
+        with _diagnostic_stage('parse_merge', label):
+            return Calendar.from_ical(staged.read_bytes())
+
+
+def _fetch_both_weeks(candidate, timeout_seconds, session):
+    if timeout_seconds <= 0:
+        raise ValueError('timeout_seconds must be positive')
+    pages = ((candidate, 'current'), (alternate_tpu_group_page_url(candidate), 'next'))
+    if session is not None:
+        # Caller-owned sessions may carry cookies and have no thread-safety contract.
+        return [_fetch_export_week(page, label, timeout_seconds, session) for page, label in pages]
+
+    # Three GETs (each can retry once) and one export POST per week.
+    budget = 7 * timeout_seconds
+    deadline = time.monotonic() + budget
+    capacity = _export_pairs
+    if not capacity.acquire(timeout=budget):
+        raise UniversityScheduleFetchError('TPU exports exceeded total wait limit')
+
+    abandoned = Event()
+    guard = Lock()
+    unfinished = {label for _, label in pages}
+
+    def finish(label):
+        with guard:
+            if label in unfinished:
+                unfinished.remove(label)
+                if not unfinished:
+                    capacity.release()
+
+    def download(page, label):
+        try:
+            if not abandoned.is_set() and time.monotonic() < deadline:
+                return _fetch_export_week(page, label, timeout_seconds)
+            raise UniversityScheduleFetchError('TPU exports exceeded total wait limit')
+        finally:
+            finish(label)
+
+    futures = []
+    try:
+        for page, label in pages:
+            try:
+                future = _week_downloads.submit(copy_context().run, download, page, label)
+            except RuntimeError as error:
+                raise UniversityScheduleFetchError('TPU week downloads unavailable') from error
+            futures.append(future)
+        remaining = max(0, deadline - time.monotonic())
+        done, pending = wait(futures, timeout=remaining, return_when=FIRST_EXCEPTION)
+        if pending:
+            for future in done:
+                future.result()  # Propagate a failed week without waiting for its sibling.
+            raise UniversityScheduleFetchError('TPU exports exceeded total wait limit')
+        return [future.result() for future in futures]
+    finally:
+        # Submitted wrappers free their pair only once both actually exit.
+        # A cancelled Future can otherwise leave work in an unbounded executor queue.
+        abandoned.set()
+        for _, label in pages[len(futures):]:
+            finish(label)
+
+
 def fetch_tpu_group_schedule(
     view_url: str,
     output_path: str | Path,
@@ -509,42 +586,24 @@ def fetch_tpu_group_schedule(
     future classes.
     Manual page selection and explicit one-week/month variants keep their range.
     """
-    client = session or _TpuSession()
     normalized_view_url = validate_tpu_group_page_url(view_url)
     reference_time = now or datetime.now(timezone.utc)
     candidate = normalized_view_url
     if auto_period:
         candidate = current_tpu_group_page_url(normalized_view_url, reference_time, week_one_start)
     if auto_period and export_variant_id == 2:
-        # Stage every export before touching the published file. A failed second
-        # download must not publish only the first half of the requested range.
-        with TemporaryDirectory(prefix='tpu-schedule-') as staging:
-            calendars = []
-            for index, page in enumerate((candidate, alternate_tpu_group_page_url(candidate))):
-                export_label = 'current' if index == 0 else 'next'
-                ical_url = discover_tpu_ical_url(
-                    page, timeout_seconds, client, export_variant_id, export_label,
-                )
-                staged = Path(staging) / f'{index}.ics'
-                with _diagnostic_stage('ics_fetch', export_label):
-                    fetch_university_schedule(
-                        ical_url, staged, timeout_seconds, session=client,
-                        allow_empty=True,
-                    )
-                with _diagnostic_stage('parse_merge', export_label):
-                    calendars.append(Calendar.from_ical(staged.read_bytes()))
-            with _diagnostic_stage('parse_merge', 'current+next'):
-                combined = _merge_tpu_calendars(calendars)
-                _normalize_tpu_event_uids(
-                    combined, tpu_group_identity_namespace(normalized_view_url),
-                )
-                serialized = combined.to_ical()
-            with _diagnostic_stage('validation', 'current+next'):
-                result = save_university_schedule(serialized, output_path, candidate)
-            if session is None:
-                logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d',
-                            result.event_count)
-            return result
+        calendars = _fetch_both_weeks(candidate, timeout_seconds, session)
+        with _diagnostic_stage('parse_merge', 'current+next'):
+            combined = _merge_tpu_calendars(calendars)
+            _normalize_tpu_event_uids(combined, tpu_group_identity_namespace(normalized_view_url))
+            serialized = combined.to_ical()
+        with _diagnostic_stage('validation', 'current+next'):
+            result = save_university_schedule(serialized, output_path, candidate)
+        if session is None:
+            logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d',
+                        result.event_count)
+        return result
+    client = session or _TpuSession()
     export_label = 'current' if auto_period else 'selected'
     ical_url = discover_tpu_ical_url(
         candidate, timeout_seconds, client, export_variant_id, export_label,

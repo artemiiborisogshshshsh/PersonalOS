@@ -337,10 +337,12 @@ class LearningLifecycleStore:
             lesson['revision'] += 1
             return deepcopy(lesson)
 
-    def set_homework_duration(self, lesson_id, minutes):
+    def set_homework_duration(self, lesson_id, minutes, *, expected_revision=None):
         self._minutes(minutes)
         with self._transaction() as state:
             lesson = state['lessons'][lesson_id]
+            if expected_revision is not None and lesson['revision'] != expected_revision:
+                return deepcopy(lesson)
             lesson.update(duration_minutes=minutes, duration_override=True)
             if not lesson['completed']:
                 lesson['remaining_minutes'] = minutes

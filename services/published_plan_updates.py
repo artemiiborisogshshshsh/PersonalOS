@@ -1744,7 +1744,7 @@ class PublishedPlanUpdates:
                 'attempted': [], 'applied': {}, 'operation': DraftOperationStore._serialize(candidate),
                 'feedback_token': feedback['token'], 'feedback_deadline': deadline.isoformat()}
 
-    def sync_learning(self, *, preview_only=False, homework_slot=None):
+    def sync_learning(self, *, preview_only=False, homework_slot=None, homework_edit=None):
         """Project saved learning changes through an immutable, restartable journal.
 
         Only descriptions of owned classes and future owned preparation blocks
@@ -1823,6 +1823,8 @@ class PublishedPlanUpdates:
                                  and base['rows'][uid]['kind'] == 'preparation'}
             retained_by_preference = opted_out | no_automatic_preparation
             pinned_start = None
+            edited_block = None
+            duration_change = None
             if homework_slot:
                 lesson_id, pinned_start = homework_slot
                 target = next((row for row in lessons if row['id'] == lesson_id), None)
@@ -1842,6 +1844,23 @@ class PublishedPlanUpdates:
                     and row['event_type'] == target['event_type']
                     and row['homework_state'] != 'assigned'
                     and datetime.fromisoformat(row['start']) == datetime.fromisoformat(target['due_at'])}
+                if homework_edit is not None:
+                    uid, old_start, old_end, revision, minutes = homework_edit
+                    blocks = [block for block in operation.blocks if block.source_event_id == target_id
+                              and block.id.startswith(('learning-prep:', REMAINDER_PREFIX))]
+                    if (len(blocks) != 1 or blocks[0].id != uid or uid not in base['rows']
+                            or blocks[0].start != old_start or blocks[0].end != old_end
+                            or old_start <= now or target['revision'] != revision):
+                        raise PlanConflict('Подготовка изменилась. Создай новый предпросмотр.')
+                    edited_block = blocks[0]
+                    managed = {target_id}
+                    if minutes != edited_block.minutes:
+                        if target_id in self.app.learning.store.feedback_covered_sources():
+                            raise PlanConflict('По подготовке уже есть отзыв. Сохрани остаток через «Задания и материалы».')
+                        duration_change = {'lesson_id': lesson_id, 'minutes': minutes, 'revision': revision}
+                    elif minutes != (target['remaining_minutes'] or target['duration_minutes']):
+                        raise PlanConflict('Длительность ДЗ изменилась. Сначала проверь актуальную подготовку.')
+                    target = {**target, 'remaining_minutes': minutes}
                 by_personal = {target_id: target}
                 lessons = [target]
             owned = {(calendar, remote['id']) for remote in remotes.values() if remote}
@@ -1871,13 +1890,16 @@ class PublishedPlanUpdates:
                                     and block.end > span.dtstart - preparation_pause
                                     for block in future for uid, span in preparation_spans.items() if uid != block.id)):
                     stable_sources.add(key)
-            retained = [block for block in operation.blocks
-                        if block.source_event_id not in managed or block.source_event_id in stable_sources
-                        or block.start <= now or block.id in decisions
-                        or block.source_event_id in protected_sources | retained_by_preference
-                        or block.id.startswith(REMAINDER_PREFIX) and (
-                            not block.id.startswith(REMAINDER_PREFIX + 'hw:')
-                            or not by_personal.get(block.source_event_id, {}).get('completed'))]
+            if edited_block is not None:
+                retained = [block for block in operation.blocks if block.id != edited_block.id]
+            else:
+                retained = [block for block in operation.blocks
+                            if block.source_event_id not in managed or block.source_event_id in stable_sources
+                            or block.start <= now or block.id in decisions
+                            or block.source_event_id in protected_sources | retained_by_preference
+                            or block.id.startswith(REMAINDER_PREFIX) and (
+                                not block.id.startswith(REMAINDER_PREFIX + 'hw:')
+                                or not by_personal.get(block.source_event_id, {}).get('completed'))]
             commitments = [*settings.sleep_commitments(now, settings.profile.planning_horizon_end(now)),
                            *settings.routine_commitments(now, settings.profile.planning_horizon_end(now), events),
                            *CalendarAvailabilityService(self.app.adapter).hard_commitments(external),
@@ -1892,6 +1914,16 @@ class PublishedPlanUpdates:
                                                        pinned_slot=pinned_start)
                 if homework_slot and not generated:
                     raise ValueError('Подготовка к этому ДЗ не помещается в выбранное время.')
+                if edited_block is not None:
+                    if len(generated) != 1:
+                        raise ValueError('Для изменения нужен один непрерывный блок подготовки.')
+                    chosen = generated[0]
+                    reason = edited_block.reason
+                    if duration_change and target['materials']:
+                        heading = '\n\nУчебные материалы:\n'
+                        reason = reason.split(heading)[0] + heading + learning_description(target, preparation=True)
+                    generated = [replace(edited_block, start=chosen.start, end=chosen.end,
+                                         minutes=chosen.minutes, reason=reason)]
             except ValueError as first_error:
                 if homework_slot:
                     raise PlanConflict(str(first_error)) from first_error
@@ -1939,12 +1971,18 @@ class PublishedPlanUpdates:
                 if row['kind'] == 'preparation' and uid not in {block.id for block in candidate.blocks}:
                     del rows[uid]
             for uid, lesson in by_personal.items():
-                if uid not in rows or decisions.get(uid, {}).get('kind') == 'deleted':
+                if edited_block is not None or uid not in rows or decisions.get(uid, {}).get('kind') == 'deleted':
                     continue
                 description = rows[uid]['data']['description'].split('\n\nУчебные материалы:\n')[0]
                 if lesson['materials']:
                     rows[uid]['data']['description'] = description + '\n\nУчебные материалы:\n' + learning_description(lesson)
             for block in candidate.blocks:
+                if edited_block is not None:
+                    if block.id == edited_block.id:
+                        rows[block.id]['data'].update(encode({'dtstart': block.start, 'dtend': block.end}))
+                        if block.reason != edited_block.reason:
+                            rows[block.id]['data']['description'] = self.app.projector._event_data(block, candidate).description
+                    continue
                 lesson = by_personal.get(block.source_event_id)
                 if block.id.startswith(REMAINDER_PREFIX):
                     continue
@@ -1974,6 +2012,8 @@ class PublishedPlanUpdates:
                        'learning_revision': 0 if homework_slot else self.app.learning.store.calendar_revision()}
             if homework_slot:
                 payload['manual_preparation_source'] = target_id
+            if duration_change:
+                payload['homework_duration_change'] = duration_change
             operation.pending_plan_update = payload
             operation.projection_pending = True
             self.app.operations.save(operation)
@@ -2168,6 +2208,13 @@ class PublishedPlanUpdates:
         for uid, decision in candidate.published_plan.get('manual_resolutions', {}).items():
             if decision['kind'] == 'moved' and final[uid]['kind'] == 'class':
                 decision['row'] = deepcopy(final[uid])
+        if duration_change := payload.get('homework_duration_change'):
+            # The provider write is verified before changing the estimate.
+            # The journal still exists until the operation save. On restart
+            # the revision guard prevents replay and protects newer user edits.
+            self.app.learning.store.set_homework_duration(
+                duration_change['lesson_id'], duration_change['minutes'],
+                expected_revision=duration_change['revision'])
         self.app.operations.save(candidate)
         if feedback_token:
             self.app.learning.store.finish_feedback_remainder(feedback_token, 'scheduled')

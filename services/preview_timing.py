@@ -58,6 +58,15 @@ def measure_preview(update):
             ordered.extend(name for name in timings if name not in summary_stages)
             metrics = ' '.join(f'{stage}_ms={round(timings[stage] * 1000)} {stage}_count={counts[stage]}'
                                for stage in ordered)
+        elapsed = monotonic() - started
+        def ms(stage):
+            return round(1000 * timings.get(stage, 0))
+        if 'source_inputs' in timings:
+            logger.info('Preview detail command=%s ack_ms=%d dispatch_ms=%d source_local_ms=%d snapshot_ms=%d '
+                        'lessons_ms=%d google_wait_ms=%d bound_lookup_ms=%d card_ms=%d preview_total_ms=%d',
+                        command, ms('ack'), round(1000 * elapsed) - ms('preview_total') - ms('ack'),
+                        ms('source_inputs') - ms('source_fetch'), ms('snapshot_reconcile'),
+                        ms('lesson_reconcile'), ms('availability_wait'), ms('bound_lookup'), ms('plan_render'), ms('preview_total'))
         logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d tpu_cache=%s %s',
                     command, delay, round((monotonic() - started) * 1000),
                     cache, metrics)

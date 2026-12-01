@@ -4,6 +4,8 @@ from __future__ import annotations
 import requests
 from googleapiclient.errors import HttpError
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import asyncio
 import logging
 import os
@@ -1241,6 +1243,39 @@ class ClosedBetaApplication:
         settings = self.profile.load()
         zone = ZoneInfo(settings.profile.timezone)
         now = self.now().astimezone(zone)
+        def source_inputs():
+            with preview_stage('source_inputs'):
+                return self._reconcile_plan_inputs(settings, zone, now, allow_source_review, allow_replacement_review)
+
+        def availability(calendars):
+            with preview_stage('calendar_availability'):
+                service = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
+                return service.load(now, settings.profile.planning_horizon_end(now), calendars=calendars)
+
+        if check_calendar and read_calendars is not None:
+            # The per-user owner has already opened this adapter and listed the
+            # calendars. Only this worker touches its transport until we join.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                future = worker.submit(copy_context().run, availability, read_calendars)
+                events, signature, alternatives, verified_moves = source_inputs()
+                with preview_stage('availability_wait'):
+                    busy = future.result()
+            calendars = read_calendars
+        else:
+            events, signature, alternatives, verified_moves = source_inputs()
+            busy = []
+            if check_calendar:
+                calendars = self._connection_calendars()
+                if calendars is None:
+                    raise CalendarNotConnected()
+                busy = availability(calendars)
+        if check_calendar and preview_calendars is not None:
+            preview_calendars.extend(calendars)
+        self._input_signature_context = (signature, alternatives)
+        self.verified_tpu_moves = verified_moves
+        return settings, now, events, signature, busy
+
+    def _reconcile_plan_inputs(self, settings, zone, now, allow_source_review, allow_replacement_review):
         state = self.source.state_store.load(self.account.id)
         source = state.sources[state.active_source_id]
         with preview_stage('source_fetch'):
@@ -1422,6 +1457,7 @@ class ClosedBetaApplication:
                 protected_personal_ids=historical,
                 published_personal_ids=published_ids,
                 moved_lab_origins=moved_lab_origins,
+                loaded_state=snapshot,
                 identity_namespace=(tpu_group_identity_namespace(source.location)
                                    if source.kind == 'tpu_group_page' else None))
         except ProtectedHistoryConflict as error:
@@ -1529,7 +1565,7 @@ class ClosedBetaApplication:
                 raise PlanConflict('Есть исчезнувшие или отменённые занятия. Эта команда не выполняла запись. Открой /review_missing.')
         elif unresolved:
             raise ValueError('Source change needs operator review')
-        preferred = self.learning.preference_events(result.personal_events)
+        preferred = self.snapshot.personal_events_with_preferences(prefs, result.personal_events, source_events=result.source_events)
         with preview_stage('lesson_reconcile'):
             self.learning.store.reconcile_lessons(preferred)
         signature_candidates = self.learning.enrich_events([
@@ -1538,7 +1574,7 @@ class ClosedBetaApplication:
         events = [event for event in signature_candidates
                   if event.id not in ended_unpublished_reviews and event.end_time > now]
         horizon_end = settings.profile.planning_horizon_end(now)
-        reconciled_source = self.snapshot._load()['source_events'] if self.updates else []
+        reconciled_source = result.source_events if self.updates else []
 
         def input_signature(eligible):
             # Keep the existing two hash schemas byte-for-byte compatible.
@@ -1579,20 +1615,7 @@ class ClosedBetaApplication:
                        for event in restored):
                     continue
                 alternatives.add(input_signature(eligible))
-        if check_calendar:
-            with preview_stage('calendar_availability'):
-                calendars = read_calendars if read_calendars is not None else self._connection_calendars()
-                if calendars is None:
-                    raise CalendarNotConnected()
-                if preview_calendars is not None:
-                    preview_calendars.extend(calendars)
-                availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                busy = availability.load(now, horizon_end, calendars=calendars)
-        else:
-            busy = []
-        self._input_signature_context = (signature, alternatives)
-        self.verified_tpu_moves = verified_moves
-        return settings, now, events, signature, busy
+        return events, signature, alternatives, verified_moves
 
     def signature_matches(self, expected, actual):
         """Recognize only hashes proven by the latest successful fresh inputs."""
@@ -1606,6 +1629,7 @@ class ClosedBetaApplication:
                             allow_replacement_review=allow_replacement_review,
                             check_calendar=False)
 
+    @preview_stage('preview_total')
     def preview(self, *, background=False):
         denied = self.access.guard()
         if denied:
@@ -1640,7 +1664,7 @@ class ClosedBetaApplication:
         relaxed = bool(operation and operation.published_plan.get('replacement_needs_publication'))
         try:
             if bound_id:
-                with preview_stage('calendar_availability'):
+                with preview_stage('calendar_availability'), preview_stage('bound_lookup'):
                     listed = self._connection_calendars()
                     if listed is None:
                         raise CalendarNotConnected()

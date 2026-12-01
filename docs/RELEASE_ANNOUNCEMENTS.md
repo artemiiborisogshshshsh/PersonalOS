@@ -110,6 +110,17 @@ Write local receipts atomically: write the complete JSON to a temporary file in
 the same directory, flush it, then rename it to the configured path. Never
 expose a partial receipt or create a success receipt before deployment checks.
 
+## Manual Telegram publication
+
+Follow the [release checklist](WEEKLY_RELEASE_PLAN.md#проверка-и-анонс-выпуска).
+The `manual_with_image` mode verifies deployment and leaves publishing to the
+operator. After the Telegram smoke check, publish one announcement with a
+release-specific cover in `@myaicalendar_updates` through Arc or Telegram. If the
+original text post cannot accept a photo, publish the cover with a link to it.
+Check the channel before sending or retrying and record the verified public
+announcement URL with the deployed SHA. If Telegram is unavailable, keep the
+release at deployed status until the announcement and cover are visible.
+
 ## Durable delivery and recovery
 
 Both modes pass only verified release identity to the same durable announcement

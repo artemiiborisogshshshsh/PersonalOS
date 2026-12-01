@@ -337,10 +337,12 @@ class LearningLifecycleStore:
             lesson['revision'] += 1
             return deepcopy(lesson)
 
-    def set_homework_duration(self, lesson_id, minutes):
+    def set_homework_duration(self, lesson_id, minutes, *, expected_revision=None):
         self._minutes(minutes)
         with self._transaction() as state:
             lesson = state['lessons'][lesson_id]
+            if expected_revision is not None and lesson['revision'] != expected_revision:
+                return deepcopy(lesson)
             lesson.update(duration_minutes=minutes, duration_override=True)
             if not lesson['completed']:
                 lesson['remaining_minutes'] = minutes
@@ -814,6 +816,7 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
     if not exact_minutes:
         maximum -= maximum % 5
     items, requests = [], {}
+    pinned_start = local(pinned_slot) if pinned_slot is not None else None
     for lesson in sorted(requested, key=lambda row: local(row['due_at'])):
         minutes = lesson['remaining_minutes'] or lesson['duration_minutes']
         chunks = []
@@ -830,10 +833,17 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
         if pinned_slot is not None:
             if len(chunks) != 1:
                 raise ValueError('ДЗ разбито на несколько блоков. Измени длительность подготовки перед переносом.')
-            chosen = local(pinned_slot)
-            if chosen < earliest or chosen + timedelta(minutes=chunks[0]) > deadline:
+            duration = timedelta(minutes=chunks[0])
+            if aware:
+                # The scheduler advances by wall-clock minutes. Keep the
+                # pinned grid at a fixed offset when it crosses a transition.
+                actual_end = (pinned_start.astimezone(timezone.utc) + duration).astimezone(zone)
+                if actual_end.utcoffset() != pinned_start.utcoffset():
+                    pinned_start = pinned_start.astimezone(timezone(pinned_start.utcoffset()))
+            finish = pinned_start + duration
+            if pinned_start < earliest or finish > deadline:
                 raise ValueError('Выбери время после занятия и до срока сдачи ДЗ.')
-            earliest, deadline = chosen, chosen + timedelta(minutes=chunks[0])
+            earliest, deadline = pinned_start, finish
         for index, minutes in enumerate(chunks):
             request_id = f"learning:{lesson['id']}:{index}"
             requests[request_id] = (lesson, minutes, earliest, deadline)
@@ -846,7 +856,7 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
                 metadata={'is_preparation': True, 'deep_work': True, 'cognitive_load': 'medium'},
             ))
     granularity = 1 if exact_minutes else 5
-    grid = (local(pinned_slot) if pinned_slot is not None else
+    grid = (pinned_start if pinned_slot is not None else
             now.replace(minute=now.minute - now.minute % granularity, second=0, microsecond=0))
     schedule = engine.schedule_items(items, grid, deadline if pinned_slot is not None else horizon_end, granularity)
     if len(items) > 1 and schedule.unscheduled_items:
@@ -863,11 +873,14 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
         slots = [slot for slot in schedule.slots if slot.scheduled_item_id == request_id]
         if not slots:
             raise ValueError(f"{lesson['course']}: не хватает свободного времени. "
-                             f"Нужно {minutes} мин подряд в окне {earliest:%d.%m %H:%M}–{deadline:%d.%m %H:%M}.")
+                             f"Нужно {minutes} мин подряд в окне {local(earliest):%d.%m %H:%M}–"
+                             f"{local(deadline):%d.%m %H:%M}.")
         start, end = min(slot.start for slot in slots), max(slot.end for slot in slots)
         if (end - start).total_seconds() != minutes * 60 or any(start < stop and end > begin
                                                                              for begin, stop in intervals):
             raise ValueError(f"{lesson['course']}: не найден непрерывный свободный блок.")
+        if pinned_start is not None:
+            start, end = local(start), local(end)
         identifier = sha256(f"{request_id}:{start.isoformat()}:{end.isoformat()}".encode()).hexdigest()[:20]
         blocks.append(DraftPreparationBlock(
             id=f'learning-prep:{identifier}', source_event_id=lesson.get('source_personal_id') or lesson['id'],

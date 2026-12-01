@@ -36,6 +36,11 @@ PREFIX = re.compile(r'^(?:добавь|добавить|создай|созда�
 HOMEWORK_ACTION = re.compile(
     r'^\s*(?:я\s+)?(?:буду\s+(?:делать|выполнять|решать)|собираюсь\s+делать|запланируй|поставь)\s+'
     r'(?:дз|домашнее задание|домашку)\b', re.I)
+PREPARATION_ACTION = re.compile(
+    r'^\s*(?:(?P<move>перенеси|перенести)\s+подготовку|'
+    r'(?:измени|изменить)\s+длительность\s+подготовки)\b[\s,:—-]*', re.I)
+UNSUPPORTED_ACTION = re.compile(
+    r'^\s*(?:/|(?:удали|отмени|перенеси|измени|покажи|открой|закрой|отправь|подтверди)\b)', re.I)
 HOMEWORK_WORD = re.compile(r'\b(?:дз|домашнее задание|домашку|домашка)\b', re.I)
 
 
@@ -48,6 +53,14 @@ class PersonalPlan:
 
 def _number(value):
     return int(value) if value.isdigit() else NUMBER_WORDS[value.casefold()]
+
+
+def _duration_minutes(match):
+    if match and match['minutes']:
+        return _number(match['minutes'])
+    if match and match['hours']:
+        return 60 * _number(match['hours'])
+    return 30 if match and 'полчаса' in match[0].casefold() else 60
 
 
 def parse_personal_plan(text, now, zone):
@@ -87,9 +100,7 @@ def parse_personal_plan(text, now, zone):
     if not now < start <= now + timedelta(days=366):
         raise ValueError('Выбери будущую дату в пределах года.')
     duration = DURATION.search(text)
-    minutes = (_number(duration['minutes']) if duration and duration['minutes'] else
-               60 * _number(duration['hours']) if duration and duration['hours'] else
-               30 if duration and 'полчаса' in duration[0].casefold() else 60)
+    minutes = _duration_minutes(duration)
     if not 1 <= minutes <= 720 or (duration is None and re.search(r'\bна (?:\d|полтор)', text, re.I)):
         raise ValueError('Укажи длительность числом от 1 до 720 минут.')
     tail_end = duration.start() if duration and duration.start() >= match.end() else len(text)
@@ -112,6 +123,7 @@ class TelegramPersonalPlans:
         self.homework_choices = None
         self.homework_selected = None
         self.homework_pending = None
+        self.transcript = None
 
     @property
     def voice(self):
@@ -126,7 +138,9 @@ class TelegramPersonalPlans:
                  'Можно также отправить текст.\n' if voice else
                  'Напиши название, дату, время и длительность одним сообщением.\n')
         return with_menu_button(self.app.reply(extra + f'Например: «{EXAMPLE}».\n'
-            'Для уже сохранённого ДЗ: «Буду делать ДЗ по математике завтра в 18:30».', [
+            'Для уже сохранённого ДЗ: «Буду делать ДЗ по математике завтра в 18:30».\n'
+            'Для существующей подготовки: «Перенеси подготовку по математике завтра в 18:30» '
+            'или «Измени длительность подготовки по математике на 45 минут».', [
             [{'text': 'Ввести голосом', 'callback_data': 'personal:voice'}]
         ] if not voice and self.app.voice_plans_enabled else []))
 
@@ -135,8 +149,45 @@ class TelegramPersonalPlans:
                 [{'text': 'Исправить', 'callback_data': 'personal:new'},
                  {'text': 'Отмена', 'callback_data': 'personal:cancel:' + token}]]
 
+    def offer_transcript(self, text):
+        self.pending = self.homework_pending = self.homework_choices = None
+        token = uuid4().hex
+        self.transcript = (token, text, self.app.now() + timedelta(minutes=10))
+        return with_menu_button(self.app.reply(
+            f'Распознано: «{text}»\nПроверь текст. Использовать его для предпросмотра?', [
+                [{'text': 'Использовать текст', 'callback_data': 'personal:transcript_accept:' + token}],
+                [{'text': 'Исправить текст', 'callback_data': 'personal:transcript_edit:' + token}],
+            ]))
+
+    def _transcript_callback(self, data):
+        if self.transcript:
+            token, text, expiry = self.transcript
+            action, _, supplied = data.rpartition(':')
+            if supplied == token and self.app.now() < expiry:
+                self.transcript = None
+                if action == 'personal:transcript_accept':
+                    return self.propose(text, voice=True)
+                if action == 'personal:transcript_edit':
+                    self.awaiting = True
+                    self.voice_until = None
+                    return with_menu_button(self.app.reply('Пришли исправленный текст одним сообщением.'))
+        return with_menu_button(self.app.reply('Расшифровка устарела. Отправь новое голосовое.'))
+
     def propose(self, text, *, voice=False):
-        self.pending = self.homework_pending = None
+        self.pending = self.homework_pending = self.homework_choices = self.transcript = None
+        if PREPARATION_ACTION.match(text):
+            if voice:
+                text = VOICE_DOT_TIME.sub(lambda match: match[0][:-1] + ':', text)
+                when = WHEN.search(text)
+                if (when and not when['period'] and _number(when['hour']) < 12
+                        and not re.fullmatch(r'0\d', when['hour'])):
+                    return with_menu_button(self.app.reply(
+                        'Уточни утро или вечер. Пришли полную команду с точным временем, например 06:30 или 18:30.'))
+            return self._choose_homework(text, edit=True)
+        if UNSUPPORTED_ACTION.match(text):
+            return with_menu_button(self.app.reply(
+                'Эту команду здесь выполнить нельзя. Опиши личное событие, запланируй сохранённое ДЗ '
+                'или укажи перенос или новую длительность подготовки.'))
         names_homework = HOMEWORK_WORD.search(text)
         if self.homework_selected is not None and (voice or not names_homework):
             lesson_id, revision = self.homework_selected
@@ -165,13 +216,26 @@ class TelegramPersonalPlans:
         return (lesson and lesson['active'] and not lesson['completed']
                 and lesson['homework_state'] == 'assigned')
 
-    def _choose_homework(self, text):
+    def _choose_homework(self, text, *, edit=False):
         self.homework_selected = self.homework_choices = None
         self.app.learning.refresh()
-        cleaned = DURATION.sub('', WHEN.sub(' ', text))
-        subject = re.search(r'\bпо\s+(.+)', cleaned, re.I)
-        query = re.findall(r'[а-яёa-z0-9]+', subject[1].casefold()) if subject else []
+        cleaned = DURATION.sub('', WHEN.sub(' ', text)).strip(' ,.!?')
+        if edit:
+            cleaned = re.sub(r'(?:^|\s+)на$', '', PREPARATION_ACTION.sub('', cleaned), flags=re.I)
+        subject = re.search(r'\b(?:по|к|для)\s+(.+)', cleaned, re.I)
+        query_text = subject[1] if subject else cleaned if edit else ''
+        query = re.findall(r'[а-яёa-z0-9]+', query_text.casefold())
         lessons = [row for row in self.app.learning.store.lessons() if self._eligible(row)]
+        if edit:
+            operations = list(self.app.operations.load_all().values())
+            if len(operations) != 1 or not operations[0].published_plan:
+                return with_menu_button(self.app.reply('Сначала опубликуй учебный план.'))
+            operation = operations[0]
+            now = self.app.now()
+            sources = {block.source_event_id for block in operation.blocks
+                       if block.id.startswith('learning-prep:') and block.start > now
+                       and block.id in operation.published_plan['rows']}
+            lessons = [row for row in lessons if (row.get('source_personal_id') or row['id']) in sources]
 
         def match(course):
             words = re.findall(r'[а-яёa-z0-9]+', course.casefold())
@@ -180,17 +244,19 @@ class TelegramPersonalPlans:
 
         lessons = sorted((row for row in lessons if match(row['course'])), key=lambda row: row['start'])
         if not lessons:
+            if edit:
+                return with_menu_button(self.app.reply('Не нашёл будущую опубликованную подготовку к этому ДЗ.'))
             return with_menu_button(self.app.reply(
                 'Не нашёл сохранённого незавершённого ДЗ по этому предмету. Выбери пару и добавь задание.',
                 [[{'text': 'Открыть задания и материалы', 'callback_data': 'main:learning'}]]))
         if len(lessons) == 1:
-            return self._homework_time(lessons[0], lessons[0]['revision'], text)
+            return self._chosen_homework(lessons[0], lessons[0]['revision'], text, edit)
         token = uuid4().hex[:16]
-        self.homework_choices = (token, lessons, text, self.app.now() + timedelta(minutes=10))
+        self.homework_choices = (token, lessons, text, self.app.now() + timedelta(minutes=10), edit)
         return self._homework_choice_page(0)
 
     def _homework_choice_page(self, page):
-        token, lessons, _, _ = self.homework_choices
+        token, lessons, _, _, edit = self.homework_choices
         pages = (len(lessons) + 7) // 8
         if not 0 <= page < pages:
             return with_menu_button(self.app.reply('Такой страницы нет.'))
@@ -202,7 +268,79 @@ class TelegramPersonalPlans:
             buttons.append([{'text': label, 'callback_data': f'personal:hw_page:{token}:{target}'}
                             for label, target in [('← Назад', page - 1), ('Далее →', page + 1)]
                             if 0 <= target < pages])
-        return with_menu_button(self.app.reply(f'Какое сохранённое ДЗ запланировать? {page + 1}/{pages}', buttons))
+        question = 'Подготовку к какому ДЗ изменить?' if edit else 'Какое сохранённое ДЗ запланировать?'
+        return with_menu_button(self.app.reply(f'{question} {page + 1}/{pages}', buttons))
+
+    def _chosen_homework(self, lesson, revision, text, edit):
+        if edit:
+            return self._prepare_homework_edit(lesson, revision, text)
+        return self._homework_time(lesson, revision, text)
+
+    def _prepare_homework_edit(self, lesson, revision, text):
+        from services.learning_lifecycle import REMAINDER_PREFIX
+
+        if not self._eligible(lesson) or lesson['revision'] != revision:
+            return with_menu_button(self.app.reply('ДЗ изменилось. Выбери его заново.'))
+        operations = list(self.app.operations.load_all().values())
+        if len(operations) != 1 or not operations[0].published_plan:
+            return with_menu_button(self.app.reply('Сначала опубликуй учебный план.'))
+        operation = operations[0]
+        now = self.app.now()
+        source = lesson.get('source_personal_id') or lesson['id']
+        blocks = [block for block in operation.blocks if block.source_event_id == source
+                  and block.id.startswith(('learning-prep:', REMAINDER_PREFIX))]
+        if (len(blocks) != 1 or blocks[0].start <= now
+                or not blocks[0].id.startswith('learning-prep:')
+                or blocks[0].id not in operation.published_plan['rows']
+                or blocks[0].id in operation.published_plan.get('manual_resolutions', {})):
+            return with_menu_button(self.app.reply(
+                'Можно изменить только один будущий блок подготовки без ручных правок и остатка.'))
+        block = blocks[0]
+        profile = self.app.profile.load().profile
+        zone = ZoneInfo(profile.timezone)
+        action = PREPARATION_ACTION.match(text)
+        duration = DURATION.search(text)
+        if action['move']:
+            moments = list(WHEN.finditer(text))
+            if len(moments) != 1:
+                return with_menu_button(self.app.reply(
+                    'Укажи новую дату и время, например «Перенеси подготовку по математике завтра в 18:30».'))
+            try:
+                when = moments[0]
+                date_prefix = re.sub(r'\bна\s+$', '', text[action.end():when.start()], flags=re.I)
+                plan = parse_personal_plan('Подготовка ' + date_prefix + text[when.start():], now, zone)
+            except ValueError as error:
+                return with_menu_button(self.app.reply(str(error)))
+            start = plan.start
+            minutes = _duration_minutes(duration) if duration else block.minutes
+        else:
+            if not duration or WHEN.search(text):
+                return with_menu_button(self.app.reply(
+                    'Укажи только новую длительность: «Измени длительность подготовки по математике на 45 минут».'))
+            start = block.start.astimezone(zone)
+            minutes = _duration_minutes(duration)
+        maximum = min(profile.max_single_block_minutes, profile.max_continuous_deep_work_minutes, 720)
+        if not 1 <= minutes <= maximum or start.minute % 5:
+            return with_menu_button(self.app.reply(
+                f'Выбери время с шагом 5 минут и длительность от 1 до {maximum} минут.'))
+        if start == block.start and minutes == block.minutes:
+            return with_menu_button(self.app.reply('У подготовки уже такое время и длительность.'))
+        self.awaiting = False
+        self.voice_until = None
+        token = uuid4().hex
+        edit = (block.id, block.start, block.end, revision, minutes)
+        self.homework_pending = (token, lesson['id'], revision, start, now + timedelta(minutes=10), zone.key, edit)
+        finish = (start.astimezone(timezone.utc) + timedelta(minutes=minutes)).astimezone(zone)
+        end = finish.strftime('%H:%M' if start.date() == finish.date() else '%d.%m %H:%M')
+        return with_menu_button(self.app.reply(
+            f'Подготовка к ДЗ: {lesson["course"]}\n'
+            f'Было: {block.start.astimezone(zone):%d.%m %H:%M} · {block.minutes} мин.\n'
+            f'Станет: {start:%d.%m %H:%M}–{end} · {minutes} мин.\n'
+            'Записать изменение в Google Calendar?', [
+                [{'text': 'Записать изменение', 'callback_data': 'personal:hw_save:' + token}],
+                [{'text': 'Исправить', 'callback_data': 'personal:new'},
+                 {'text': 'Отмена', 'callback_data': 'personal:hw_cancel:' + token}],
+            ]))
 
     def _homework_time(self, lesson, revision, text, *, voice=False):
         if not self._eligible(lesson) or lesson['revision'] != revision:
@@ -250,7 +388,7 @@ class TelegramPersonalPlans:
         self.awaiting = False
         self.voice_until = None
         token = uuid4().hex
-        self.homework_pending = (token, lesson['id'], revision, plan.start, now + timedelta(minutes=10), zone.key)
+        self.homework_pending = (token, lesson['id'], revision, plan.start, now + timedelta(minutes=10), zone.key, None)
         return with_menu_button(self.app.reply(
             f'Подготовка к сохранённому ДЗ: {lesson["course"]}\n'
             f'{plan.start:%d.%m.%Y %H:%M} — {finish:%d.%m %H:%M} ({zone.key})\n'
@@ -267,7 +405,7 @@ class TelegramPersonalPlans:
                 'Назови дату и время, например «завтра в 18:30».'))
         pick = re.fullmatch(r'personal:hw_(pick|page):([0-9a-f]{16}):([0-9]{1,5})', data)
         if pick and self.homework_choices:
-            token, lessons, text, expiry = self.homework_choices
+            token, lessons, text, expiry, edit = self.homework_choices
             if pick[2] == token and self.app.now() < expiry:
                 index = int(pick[3])
                 if pick[1] == 'page':
@@ -275,10 +413,10 @@ class TelegramPersonalPlans:
                 if index < len(lessons):
                     self.homework_choices = None
                     selected = lessons[index]
-                    return self._homework_time(self.app.learning.store.get_lesson(selected['id']),
-                                               selected['revision'], text)
+                    return self._chosen_homework(self.app.learning.store.get_lesson(selected['id']),
+                                                 selected['revision'], text, edit)
         if self.homework_pending:
-            token, lesson_id, revision, start, expiry, zone = self.homework_pending
+            token, lesson_id, revision, start, expiry, zone, edit = self.homework_pending
             if data == 'personal:hw_cancel:' + token:
                 self.clear()
                 return with_menu_button(self.app.reply('Запись подготовки отменена.'))
@@ -286,17 +424,18 @@ class TelegramPersonalPlans:
                 lesson = self.app.learning.store.get_lesson(lesson_id)
                 if (self._eligible(lesson) and lesson['revision'] == revision
                         and self.app.profile.load().profile.timezone == zone):
-                    return self._save_homework_slot(lesson, start)
+                    return self._save_homework_slot(lesson, start, edit)
         return with_menu_button(self.app.reply('Этот выбор ДЗ устарел. Начни заново.'))
 
-    def _save_homework_slot(self, lesson, start):
+    def _save_homework_slot(self, lesson, start, edit):
         from services.published_plan_updates import PlanConflict
         self.homework_pending = None
         self.awaiting = True
         if not self.app.updates:
             return with_menu_button(self.app.reply('Сначала опубликуй учебный план.'))
         try:
-            result = self.app.updates.sync_learning(homework_slot=(lesson['id'], start))
+            result = self.app.updates.sync_learning(
+                homework_slot=(lesson['id'], start), homework_edit=edit)
         except PlanConflict as error:
             if any(op.projection_pending for op in self.app.operations.load_all().values()):
                 return with_menu_button(self.app.reply(str(error) + ' Проверь сохранённое обновление.', [
@@ -311,10 +450,13 @@ class TelegramPersonalPlans:
             return with_menu_button(self.app.reply(result))
         self.clear()
         self.app.learning.refresh()
+        duration = f' Длительность — {edit[-1]} мин.' if edit else ''
         return with_menu_button(self.app.reply(
-            f'Подготовка к ДЗ «{lesson["course"]}» стоит в Google Calendar на {start:%d.%m.%Y в %H:%M}.'))
+            f'Подготовка к ДЗ «{lesson["course"]}» стоит в Google Calendar на {start:%d.%m.%Y в %H:%M}.' + duration))
 
     def callback(self, data):
+        if data.startswith('personal:transcript_'):
+            return self._transcript_callback(data)
         if data.startswith('personal:hw_'):
             return self._homework_callback(data)
         if data == 'personal:new':
@@ -348,7 +490,7 @@ class TelegramPersonalPlans:
                     self.clear()
                     return with_menu_button(self.app.reply('Событие уже изменилось в Google Calendar. Проверь календарь.'))
             else:
-                busy = CalendarAvailabilityService(adapter, excluded_calendar_names=()).load(plan.start, plan.end)
+                busy = self.app.planning_busy(plan.start, plan.end)
                 overlaps = [item for item in busy if item.start < plan.end and item.end > plan.start]
                 if overlaps:
                     titles = ', '.join(item.title[:65] for item in overlaps[:3])

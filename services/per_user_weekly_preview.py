@@ -49,7 +49,7 @@ class PerUserWeeklyPreview:
         self.plan_provider = plan_provider
         self.pipeline_factory = pipeline_factory
 
-    def preview(self) -> WeeklyPlan:
+    def preview(self, *, tutoring_proposal=None) -> WeeklyPlan:
         """Return a selected or infeasible local draft without approving it."""
         try:
             settings = UserPlanningProfileStore(
@@ -69,7 +69,7 @@ class PerUserWeeklyPreview:
             plan, profile_timezone, horizon_timezone,
         )
         tutoring_commitments, tutoring_work = self._tutoring_inputs(
-            plan, profile_timezone, horizon_timezone,
+            plan, profile_timezone, horizon_timezone, tutoring_proposal,
         )
         project_work = self._project_inputs(plan, profile_timezone, horizon_timezone)
         self._assert_no_id_collisions(plan, [*blockers, *tutoring_commitments, *tutoring_work, *project_work])
@@ -323,10 +323,13 @@ class PerUserWeeklyPreview:
                     )
         return items
 
-    def _tutoring_inputs(self, plan, profile_timezone, horizon_timezone):
+    def _tutoring_inputs(self, plan, profile_timezone, horizon_timezone, proposal=None):
         commitments = []
         work = []
-        for session in UserTutoringStore(self.state_directory).load():
+        sessions = UserTutoringStore(self.state_directory).load()
+        if proposal is not None:
+            sessions.append(proposal)
+        for session in sessions:
             # Namespace the domain ID before conversion: lesson, travel and
             # preparation IDs then stay stable together across restarts.
             session = replace(

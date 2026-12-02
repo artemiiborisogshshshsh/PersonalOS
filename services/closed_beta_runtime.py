@@ -1750,6 +1750,15 @@ class ClosedBetaApplication:
                             if (relaxed and operation.published_plan.get('rows') == {}
                                     and callable(getattr(type(self.adapter), 'calendar_is_empty_for_preview', None))):
                                 options['replacement_id'] = bound_id
+                            elif (not background and operation.status == 'confirmed'
+                                  and not operation.projection_pending and not operation.pending_calendar_writes
+                                  and not relaxed and not class_recovery_path(self).exists()):
+                                rows = operation.published_plan.get('rows', {})
+                                collection_limit = getattr(type(self.adapter), 'preview_collection_limit', None)
+                                limit = self.adapter.preview_collection_limit() if callable(collection_limit) else 0
+                                if (0 < len(rows) <= limit and not operation.published_plan.get('manual_resolutions')
+                                        and all(row.get('event_id') for row in rows.values())):
+                                    options['collection_id'] = bound_id
                             listed, first_availability_pages = self.adapter.prefetch_preview_availability(
                                 hints, now, settings.profile.planning_horizon_end(now), **options)
                             self._last_calendar_list = listed
@@ -1844,7 +1853,8 @@ class ClosedBetaApplication:
                     ]])
             response = self.updates.preview(
                 operation, settings, now, events, signature, busy, visible_calendars=preview_calendars,
-                replacement_empty=getattr(first_availability_pages, 'replacement_empty', None))
+                replacement_empty=getattr(first_availability_pages, 'replacement_empty', None),
+                identity_collection=getattr(first_availability_pages, 'identity_collection', None))
             bound = operation.published_plan.get('calendar_id')
             if (self.pending and self.pending[2] == 'plan-update'
                     and not any(item.get('id') == bound for item in self._last_calendar_list)):

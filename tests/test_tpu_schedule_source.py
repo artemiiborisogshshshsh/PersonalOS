@@ -79,6 +79,24 @@ def test_discovers_current_ical_link_from_stable_tpu_group_page():
     assert session.urls == [VIEW_URL, SOURCE_URL]
 
 
+def test_group_control_discovery_keeps_first_matching_tag_across_parse_chunks():
+    prefix = (
+        b'<!-- <a data-source="/app/modal/source.html?kalendar=comment"> -->'
+        b'<script>"<a data-source=\'/app/modal/source.html?kalendar=script\'>"</script>'
+        b'<a data-source="/app/modal/source.html?class=export"></a>'
+    )
+    control = b'<a data-source="/app/modal/source.html?class=export&amp;kalendar=nUgbIg">iCal</a>'
+    group_page = (prefix.ljust(4090) + control
+                  + b'<a data-source="/app/modal/source.html?kalendar=later"></a>')
+    session = FakeSession({
+        VIEW_URL: response(group_page),
+        SOURCE_URL: response(f'<input value="{ICAL_URL}">'.encode()),
+    })
+
+    assert discover_tpu_ical_url(VIEW_URL, session=session) == ICAL_URL
+    assert session.urls == [VIEW_URL, SOURCE_URL]
+
+
 def test_existing_cached_export_does_not_bypass_requested_two_week_range():
     action = 'https://ro-rasp.tpu.ru/app/modal/update.html?class=export&kalendar=nUgbIg'
     session = FakeSession({
@@ -636,6 +654,20 @@ def test_merge_preserves_recurrence_instances_and_ignores_export_timestamps():
     second.add_component(instance)
     merged = _merge_tpu_calendars([first, second])
     assert len(merged.walk('VEVENT')) == 2
+
+
+def test_merge_keeps_calendar_headers_and_original_export_events():
+    first = Calendar.from_ical(ics_payload())
+    first.add('x-wr-calname', 'ТПУ')
+    first.walk('VEVENT')[0].add('dtstamp', datetime(2026, 9, 1, tzinfo=timezone.utc))
+    second = Calendar.from_ical(ics_payload())
+    second.walk('VEVENT')[0].add('dtstamp', datetime(2026, 9, 2, tzinfo=timezone.utc))
+    original = first.to_ical(), second.to_ical()
+
+    merged = _merge_tpu_calendars([first, second])
+    assert merged.to_ical() == original[0]
+    _normalize_tpu_event_uids(merged, tpu_group_identity_namespace(VIEW_URL))
+    assert (first.to_ical(), second.to_ical()) == original
 
 
 def test_academic_week_keeps_configured_year_across_new_year_and_explicit_anchor():

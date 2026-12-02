@@ -87,14 +87,15 @@ class CalendarHttp(httplib2.Http):
 class PreviewAvailabilityPages(dict):
     """First pages and optional full-collection evidence from the same preview."""
 
-    def __init__(self, calendars, replacement_id):
+    def __init__(self, calendars, replacement_id, collection_id=None):
         super().__init__()
         self.replacement_id = replacement_id
-        self.replacement_role = None
-        if replacement_id:
-            self.replacement_role = next((item.get('accessRole') for item in calendars
-                                          if item.get('id') == replacement_id), None)
+        self.probe_id = replacement_id or collection_id
+        self.probe_role = next((item.get('accessRole') for item in calendars
+                                if item.get('id') == self.probe_id), None) if self.probe_id else None
         self.replacement_empty = None
+        self.identity_collection = None
+        self.versioned_horizon_id = None
 
 
 class GoogleCalendarAdapter(CalendarAdapter):
@@ -110,6 +111,9 @@ class GoogleCalendarAdapter(CalendarAdapter):
     DEFAULT_HTTP_TIMEOUT_SECONDS = 20.0
     IDENTITY_BATCH_LIMIT = 100
     PREVIEW_CALENDAR_LIST_FIELDS = 'nextPageToken,items(id,summary,accessRole,primary,timeZone)'
+    PREVIEW_COLLECTION_PREFETCH_LIMIT = 100
+    PREVIEW_COLLECTION_FIELDS = ('kind,accessRole,nextPageToken,items(id,iCalUID,etag,status,summary,'
+                                 'description,location,start,end,recurrence,recurringEventId,extendedProperties(private))')
     _BATCH_PHASES = {
         'calendar_availability_prefetch_http_batch': 'fused',
         'calendar_availability_http_batch': 'availability',
@@ -356,22 +360,33 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 return calendars
             response = self._execute_preview_read(self._calendar_list_request(page_token, preview=preview), 'list')
 
-    def prefetch_preview_availability(self, calendar_hints, start, end, *, replacement_id=None):
+    def preview_collection_limit(self):
+        """Advertise the extension only when both preview methods support it."""
+        if (getattr(self.prefetch_preview_availability, '__func__', None)
+                is GoogleCalendarAdapter.prefetch_preview_availability
+                and getattr(self.get_preview_event_pairs, '__func__', None) is GoogleCalendarAdapter.get_preview_event_pairs):
+            return self.PREVIEW_COLLECTION_PREFETCH_LIMIT
+        return 0
+
+    def prefetch_preview_availability(self, calendar_hints, start, end, *, replacement_id=None, collection_id=None):
         """Read the calendar list, fusing event pages only for previously listed IDs."""
         if self.service is None:
             raise RuntimeError('Adapter not initialized')
         calendar_ids = list(dict.fromkeys(calendar_hints))
         if not calendar_ids:
-            return self._list_preview_calendars(replacement_id)
+            return self._list_preview_calendars(replacement_id, collection_id)
         # Keep the optional full-collection probe within the availability batch limit.
-        proof_key = ('empty', replacement_id)
-        include_proof = len(calendar_ids) <= 8 and replacement_id in calendar_ids
+        probe_id = replacement_id or collection_id
+        probe_key = ('full', probe_id)
+        include_probe = len(calendar_ids) <= 8 and probe_id in calendar_ids
+        versioned_id = probe_id if include_probe and not replacement_id else None
         calendar_ids = calendar_ids[:9]
         entries = [(None, self._calendar_list_request(None, preview=True))]
-        entries.extend((calendar_id, self._availability_request(calendar_id, None, start, end))
+        entries.extend((calendar_id, self._availability_request(
+            calendar_id, None, start, end, **({'include_etag': True} if calendar_id == versioned_id else {})))
                        for calendar_id in calendar_ids)
-        if include_proof:
-            entries.append((proof_key, self._empty_calendar_request(replacement_id, include_role=True)))
+        if include_probe:
+            entries.append((probe_key, self._preview_probe_request(probe_id, replacement_id)))
         try:
             observed = self._execute_read_batch(
                 entries, 'calendar_availability_prefetch_http_batch', defer_errors=True)
@@ -381,14 +396,14 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if not transient_error(error) and (
                     status in {401, 403} or not (isinstance(error, BatchError) or unsupported_batch)):
                 raise
-            return self._list_preview_calendars(replacement_id)
+            return self._list_preview_calendars(replacement_id, None)
         first_page, error = observed[None]
         if error is not None:
             if transient_error(error):
-                return self._list_preview_calendars(replacement_id)
+                return self._list_preview_calendars(replacement_id, collection_id)
             raise error
         calendars = self._calendar_list_pages(first_page, preview=True)
-        pages = PreviewAvailabilityPages(calendars, replacement_id)
+        pages = PreviewAvailabilityPages(calendars, replacement_id, collection_id)
         for calendar in calendars:
             calendar_id = calendar.get('id')
             if not calendar_id or calendar_id not in observed:
@@ -401,30 +416,72 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if page is not None and page.get('accessRole') != calendar.get('accessRole'):
                 continue
             pages[calendar_id] = (page, error)
-        if include_proof:
-            self._accept_empty_preview(pages, pages.get(replacement_id, (None, None))[0], observed.get(proof_key))
+            if calendar_id == versioned_id:
+                pages.versioned_horizon_id = versioned_id
+        if include_probe:
+            self._accept_preview_probe(pages, pages.get(probe_id, (None, None))[0], observed.get(probe_key), start, end)
         record_google_read('discovery', fused=1, visible=len(calendars), reused=len(pages))
         return calendars, pages
 
-    def _list_preview_calendars(self, replacement_id):
+    def _list_preview_calendars(self, replacement_id, collection_id):
         page = self._execute_preview_read(self._calendar_list_request(None, preview=True), 'list')
         calendars = self._calendar_list_pages(page, preview=True)
         record_google_read('discovery', visible=len(calendars))
-        return calendars, PreviewAvailabilityPages(calendars, replacement_id)
+        return calendars, PreviewAvailabilityPages(calendars, replacement_id, collection_id)
 
-    @classmethod
-    def _accept_empty_preview(cls, pages, horizon_page, proof_response):
+    def _preview_probe_request(self, probe_id, replacement_id):
+        if replacement_id:
+            return self._empty_calendar_request(probe_id, include_role=True)
+        return self._preview_collection_request(probe_id, None, projected=True)
+
+    def _accept_preview_probe(self, pages, horizon_page, proof_response, start, end):
         if not proof_response or not isinstance(horizon_page, dict):
             return
         proof, error = proof_response
-        role = pages.replacement_role
+        role = pages.probe_role
         if (error is not None or not isinstance(proof, dict) or proof.get('kind') != 'calendar#events'
                 or role not in {'owner', 'writer'} or proof.get('accessRole') != role
                 or horizon_page.get('accessRole') != role):
             return
-        empty = cls._is_empty_calendar_page(proof)
-        if not empty or not (horizon_page.get('items') or horizon_page.get('nextPageToken')):
-            pages.replacement_empty = empty
+        if pages.replacement_id:
+            empty = self._is_empty_calendar_page(proof)
+            if not empty or not (horizon_page.get('items') or horizon_page.get('nextPageToken')):
+                pages.replacement_empty = empty
+            return
+        if self._same_identity_versions_in_horizon(proof, horizon_page, start, end):
+            pages.identity_collection = (pages.probe_id, proof)
+
+    def _same_identity_versions_in_horizon(self, collection, horizon, start, end):
+        # Both views must be complete. Google can execute batch members in
+        # either order, so a change in horizon membership or ETag needs a new read.
+        if collection.get('nextPageToken') or horizon.get('nextPageToken'):
+            return False
+        start = self._parse_datetime(self._format_datetime(start))
+        end = self._parse_datetime(self._format_datetime(end))
+        try:
+            expected = {}
+            for event in collection.get('items', []):
+                if event.get('status') == 'cancelled':
+                    continue
+                if 'recurrence' in event or 'recurringEventId' in event:
+                    return False
+                left = self._parse_datetime(event['start']['dateTime'])
+                right = self._parse_datetime(event['end']['dateTime'])
+                if left < end and start < right:
+                    if not event['id'] or not event['etag'] or event['id'] in expected:
+                        return False
+                    expected[event['id']] = event['etag']
+            observed = {}
+            for event in horizon.get('items', []):
+                if event.get('status') == 'cancelled':
+                    continue
+                if not event['id'] or not event['etag'] or event['id'] in observed:
+                    return False
+                observed[event['id']] = event['etag']
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # All-day, recurring, or malformed rows are left to ordinary validation.
+            return False
+        return bool(expected) and expected == observed
 
     def calendar_is_accessible(self, calendar_id: str) -> bool:
         """Only collection 404 means this saved binding is unavailable."""
@@ -559,12 +616,13 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if not page_token:
                 return events
 
-    def _availability_request(self, calendar_id, page_token, start, end):
+    def _availability_request(self, calendar_id, page_token, start, end, *, include_etag=False):
+        version = ',etag' if include_etag else ''
         return self.service.events().list(
             calendarId=calendar_id, pageToken=page_token,
             timeMin=self._format_datetime(start), timeMax=self._format_datetime(end),
             singleEvents=True, orderBy='startTime', maxResults=2500,
-            fields='accessRole,nextPageToken,items(id,status,summary,description,start(dateTime),end(dateTime))',
+            fields=f'accessRole,nextPageToken,items(id{version},status,summary,description,start(dateTime),end(dateTime))',
         )
 
     def list_availability_events(self, calendar_ids, start, end, *, first_pages=None):
@@ -573,6 +631,8 @@ class GoogleCalendarAdapter(CalendarAdapter):
             raise RuntimeError('Adapter not initialized')
         events = {calendar_id: [] for calendar_id in calendar_ids}
         first_pages = first_pages if first_pages is not None else {}
+        versioned_id = (first_pages.versioned_horizon_id
+                        if isinstance(first_pages, PreviewAvailabilityPages) else None)
         pending = []
         for calendar_id in events:
             page, error = first_pages.get(calendar_id, (None, None))
@@ -589,27 +649,44 @@ class GoogleCalendarAdapter(CalendarAdapter):
             # A single calendar page may contain thousands of events. Bound each response batch.
             for offset in range(0, len(pending), 10):
                 members = pending[offset:offset + 10]
-                requests = [(calendar_id, self._availability_request(calendar_id, token, start, end))
+                probe_id = None
+                if (1 < len(members) < 10 and isinstance(first_pages, PreviewAvailabilityPages)
+                        and first_pages.probe_role in {'owner', 'writer'} and (first_pages.probe_id, None) in members):
+                    probe_id = first_pages.probe_id
+                    if not first_pages.replacement_id:
+                        versioned_id = probe_id
+                requests = [(calendar_id, self._availability_request(
+                    calendar_id, token, start, end, **({'include_etag': True} if calendar_id == versioned_id else {})))
                             for calendar_id, token in members]
                 if len(requests) == 1:
                     calendar_id, request = requests[0]
                     pages = {calendar_id: self._execute_preview_read(request, 'availability')}
                 else:
                     optional = ()
-                    proof_key = None
-                    if (len(requests) < 10 and isinstance(first_pages, PreviewAvailabilityPages)
-                            and first_pages.replacement_role in {'owner', 'writer'}
-                            and (first_pages.replacement_id, None) in members):
-                        replacement_id = first_pages.replacement_id
-                        proof_key = ('empty', replacement_id)
-                        requests.append((proof_key, self._empty_calendar_request(replacement_id, include_role=True)))
-                        optional = (proof_key,)
-                    observed = retry_read(
-                        lambda: self._execute_read_batch(requests, 'calendar_availability_http_batch', optional=optional),
-                        reconnect=lambda: _reconnect_read(self.service._http, 'availability'))
+                    probe_key = None
+                    if probe_id is not None:
+                        probe_key = ('full', probe_id)
+                        requests.append((probe_key, self._preview_probe_request(probe_id, first_pages.replacement_id)))
+                        optional = (probe_key,)
+                    def read_batch():
+                        return retry_read(
+                            lambda: self._execute_read_batch(requests, 'calendar_availability_http_batch',
+                                                             optional=optional),
+                            reconnect=lambda: _reconnect_read(self.service._http, 'availability'))
+
+                    try:
+                        observed = read_batch()
+                    except HttpError as error:
+                        if probe_key is None or first_pages.replacement_id or error.resp.status != 413:
+                            raise
+                        # The collection member can make a previously viable batch too large.
+                        requests.pop()
+                        probe_key = None
+                        optional = ()
+                        observed = read_batch()
                     pages = {calendar_id: observed[calendar_id][0] for calendar_id, _ in members}
-                    if proof_key is not None:
-                        self._accept_empty_preview(first_pages, pages[replacement_id], observed.get(proof_key))
+                    if probe_key is not None:
+                        self._accept_preview_probe(first_pages, pages[probe_id], observed.get(probe_key), start, end)
                 for calendar_id, page in pages.items():
                     events[calendar_id].extend(page.get('items', []))
                     if page.get('nextPageToken'):
@@ -1057,8 +1134,17 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if not page_token:
                 return None
 
-    def get_preview_event_pairs(self, calendar_id: str, identities: Dict[str, Optional[str]], *, exact_uids=()):
+    def _preview_collection_request(self, calendar_id, page_token, *, projected=False):
+        fields = {'fields': self.PREVIEW_COLLECTION_FIELDS} if projected else {}
+        page_size = self.PREVIEW_COLLECTION_PREFETCH_LIMIT if projected else 250
+        return self.service.events().list(calendarId=calendar_id, pageToken=page_token,
+                                          maxResults=page_size, **fields)
+
+    def get_preview_event_pairs(self, calendar_id: str, identities: Dict[str, Optional[str]], *, exact_uids=(),
+                                first_page=None):
         """Index a fresh collection for ordinary previews; verify exceptions by exact reads."""
+        if first_page is not None and first_page.get('nextPageToken'):
+            first_page = None
         forced = {uid: event_id for uid, event_id in identities.items() if not event_id or uid in exact_uids}
         if len(forced) == len(identities):
             with preview_stage('calendar_preview_exact_fallback'):
@@ -1074,16 +1160,22 @@ class GoogleCalendarAdapter(CalendarAdapter):
             # Bound the scan for unexpectedly large calendars. Exact reads
             # remain available if we cannot index the complete collection.
             for page_index in range(4):
-                request = self.service.events().list(calendarId=calendar_id, pageToken=page_token, maxResults=250)
                 with preview_stage('calendar_preview_events_list'):
-                    if page_index == 0 and 0 < forced_requests < self.IDENTITY_BATCH_LIMIT:
-                        responses = self._read_event_pair_responses(calendar_id, forced, first_page=request)
-                        page = responses[None][0]
-                        pairs = self._decode_event_pairs(forced, responses)
-                    elif isinstance(request, CalendarReadRequest):
-                        page = self._execute_preview_read(request, 'collection')
+                    combine_exact = page_index == 0 and 0 < forced_requests < self.IDENTITY_BATCH_LIMIT
+                    if page_index == 0 and first_page is not None:
+                        page = first_page
+                        if combine_exact:
+                            pairs = self.get_event_pairs(calendar_id, forced)
                     else:
-                        page = retry_read(request.execute, reconnect=lambda: self.service._http.close())
+                        request = self._preview_collection_request(calendar_id, page_token)
+                        if combine_exact:
+                            responses = self._read_event_pair_responses(calendar_id, forced, first_page=request)
+                            page = responses[None][0]
+                            pairs = self._decode_event_pairs(forced, responses)
+                        elif isinstance(request, CalendarReadRequest):
+                            page = self._execute_preview_read(request, 'collection')
+                        else:
+                            page = retry_read(request.execute, reconnect=lambda: self.service._http.close())
                 for item in page.get('items', []):
                     uid = item.get('iCalUID')
                     event_id = item.get('id')

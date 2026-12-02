@@ -60,11 +60,12 @@ class TelegramLearningFlow:
 
     def enrich_events(self, events):
         from dataclasses import replace
-        lessons = {row.get('source_personal_id'): row for row in self.store.lessons()}
+        events = list(events)
+        lessons = self.store.lessons_with_materials({event.id for event in events})
         result = []
         for event in events:
             lesson = lessons.get(event.id)
-            if lesson and lesson['materials']:
+            if lesson:
                 description = event.description.split('\n\nУчебные материалы:\n')[0]
                 event = replace(event, description=description + '\n\nУчебные материалы:\n' + learning_description(lesson))
             result.append(event)
@@ -72,11 +73,12 @@ class TelegramLearningFlow:
 
     def enrich_blocks(self, blocks):
         from dataclasses import replace
-        lessons = {row.get('source_personal_id'): row for row in self.store.lessons()}
+        blocks = list(blocks)
+        lessons = self.store.lessons_with_materials({block.source_event_id for block in blocks})
         result = []
         for block in blocks:
             lesson = lessons.get(block.source_event_id)
-            if lesson and lesson['materials']:
+            if lesson:
                 block = replace(block, reason=block.reason.split('\n\nУчебные материалы:\n')[0]
                                 + '\n\nУчебные материалы:\n' + learning_description(lesson, preparation=True))
             result.append(block)

@@ -495,7 +495,7 @@ class PublishedPlanUpdates:
             return self.app.reply(detail + ' Записи в Calendar не было; открой /review_calendar.')
 
     def validate(self, operation, payload=None, *, preview=False, preview_reads=None,
-                 archived_etag_changes=None, local_checkpoint=False):
+                 archived_etag_changes=None, local_checkpoint=False, identity_collection=None):
         base = operation.published_plan
         if not base:
             raise PlanConflict('У этого плана нет снимка опубликованной версии. Нужна проверка оператором; миграции нет.')
@@ -568,7 +568,10 @@ class PublishedPlanUpdates:
                             # exact UID observations, not a second full scan.
                             fresh = read_pairs(calendar, missing)
                         else:
-                            fresh = preview_pairs(calendar, missing, exact_uids=exact_uids)
+                            options = {}
+                            if identity_collection and identity_collection[0] == calendar:
+                                options['first_page'] = identity_collection[1]
+                            fresh = preview_pairs(calendar, missing, exact_uids=exact_uids, **options)
                         observed.update(((uid, event_id), fresh[uid]) for uid, event_id in missing.items())
                     pairs = {uid: observed[(uid, event_id)] for uid, event_id in identities.items()}
             else:
@@ -749,11 +752,12 @@ class PublishedPlanUpdates:
                                        'Запись остановлена; нужен пересчёт свободного времени.')
 
     def build(self, operation, settings, now, events, signature, busy, *, preview_reads=None,
-              archived_etag_changes=None):
+              archived_etag_changes=None, identity_collection=None):
         with preview_stage('plan_baseline_check'):
             remotes = self.validate(operation, preview=archived_etag_changes is not None or preview_reads is not None,
                                     preview_reads=preview_reads,
-                                    archived_etag_changes=archived_etag_changes)
+                                    archived_etag_changes=archived_etag_changes,
+                                    identity_collection=identity_collection)
         base = operation.published_plan
         calendar = base['calendar_id']
         if base.get('replacement_needs_publication') and not base['rows']:
@@ -1436,7 +1440,7 @@ class PublishedPlanUpdates:
         return result
 
     def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=(),
-                replacement_empty=None):
+                replacement_empty=None, identity_collection=None):
         if operation.pending_plan_update.get('kind') == 'delete':
             return self.app.reply('Удаление ещё не завершено. Открой /review_missing; не очищай журналы.')
         started_moves = []
@@ -1457,7 +1461,7 @@ class PublishedPlanUpdates:
             if not operation.pending_plan_update and self._signature_matches(operation.content_hash, signature):
                 with preview_stage('calendar_plan_check'):
                     self.validate(operation, preview=True, preview_reads=preview_reads,
-                                  archived_etag_changes=archived_etag_changes)
+                                  archived_etag_changes=archived_etag_changes, identity_collection=identity_collection)
                 notice = ''
                 if operation.omitted_preparations:
                     notice = (f'\nС твоего согласия пропущено подготовок с прошедшим сроком: '
@@ -1476,7 +1480,7 @@ class PublishedPlanUpdates:
             with preview_stage('build_plan'):
                 payload = deepcopy(operation.pending_plan_update) or self.build(
                     operation, settings, now, events, signature, busy, preview_reads=preview_reads,
-                    archived_etag_changes=archived_etag_changes)
+                    archived_etag_changes=archived_etag_changes, identity_collection=identity_collection)
             if not self._signature_matches(payload['signature'], signature):
                 if operation.pending_plan_update:
                     return self.preview_partial_checkpoint(operation, signature, now)

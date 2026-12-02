@@ -16,6 +16,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from icalendar import Calendar as ICalendar
@@ -23,7 +24,9 @@ from icalendar import Calendar as ICalendar
 from models import EventType, PersonalAttendanceRule, PersonalEventState, UniversityEvent, UniversityEventStatus
 from scripts.parse_ics import parse_ics
 from services.preview_timing import logger as preview_logger, preview_stage
-from services.adaptive_preparation_service import AdaptivePreparationService, DraftCalendarProjector
+from services.adaptive_preparation_service import (
+    AdaptivePreparationService, DraftCalendarProjector, PreparationPlacementCache,
+)
 from services.attendance_preferences import AttendancePreferenceStore, SubjectAttendancePreference, course_name, lab_slot_key
 from services.attendance_service import AttendanceRuleService
 from services.calendar.personal_event_sync_service import PersonalEventSyncService
@@ -253,6 +256,7 @@ class ClosedBetaApplication:
         self.now = now or (lambda: datetime.now(ZoneInfo(self.profile.load().profile.timezone)))
         self.pending = None
         self._last_calendar_list = None
+        self._initial_preparation_placement = PreparationPlacementCache()
         self._schedule_delivery_check_after = None
         self.image_pending = None
         self.image_editing = False
@@ -529,8 +533,12 @@ class ClosedBetaApplication:
     def _initialize_calendar(self):
         return self.adapter.is_initialized or asyncio.run(self.adapter.initialize())
 
-    def _connection_calendars(self):
+    def _connection_calendars(self, *, abandon=None):
+        if abandon is not None and abandon.is_set():
+            return None
         if not self._initialize_calendar():
+            return None
+        if abandon is not None and abandon.is_set():
             return None
         return self._list_visible_calendars()
 
@@ -1267,29 +1275,46 @@ class ClosedBetaApplication:
                 return self._reconcile_plan_inputs(settings, zone, now, allow_source_review,
                                                    allow_replacement_review, tpu_prefetch)
 
-        def availability(calendars):
+        def calendar_inputs(calendars, abandon=None):
+            if calendars is None:
+                with preview_stage('calendar_discovery'):
+                    calendars = self._connection_calendars(abandon=abandon)
+                if calendars is None:
+                    raise CalendarNotConnected()
+            if abandon is not None and abandon.is_set():
+                return calendars, []
             with preview_stage('calendar_availability'):
                 service = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                return service.load(now, settings.profile.planning_horizon_end(now),
+                busy = service.load(now, settings.profile.planning_horizon_end(now),
                                     calendars=calendars, first_pages=first_availability_pages)
+            return calendars, busy
 
-        if check_calendar and read_calendars is not None:
-            # The per-user owner has already opened this adapter and listed the
-            # calendars. Only this worker touches its transport until we join.
+        if check_calendar and (read_calendars is not None or tpu_prefetch is not None):
+            # Only this worker touches the Calendar transport until we join.
+            # An unpublished preview discovers calendars while the TPU read runs.
+            abandon = Event() if read_calendars is None else None
+
+            def read_calendar():
+                with tpu_prefetch[1].during_lookup() if abandon is not None else nullcontext():
+                    return calendar_inputs(read_calendars, abandon)
+
             with ThreadPoolExecutor(max_workers=1) as worker:
-                future = worker.submit(copy_context().run, availability, read_calendars)
-                events, signature, alternatives, verified_moves = source_inputs()
+                future = worker.submit(copy_context().run, read_calendar)
+                try:
+                    # Preserve the unpublished path's source-before-Calendar error order.
+                    events, signature, alternatives, verified_moves = source_inputs()
+                except BaseException:
+                    if abandon is not None:
+                        abandon.set()
+                        future.cancel()
+                    raise
                 with preview_stage('availability_wait'):
-                    busy = future.result()
-            calendars = read_calendars
+                    calendars, busy = future.result()
         else:
             events, signature, alternatives, verified_moves = source_inputs()
             busy = []
             if check_calendar:
-                calendars = self._connection_calendars()
-                if calendars is None:
-                    raise CalendarNotConnected()
-                busy = availability(calendars)
+                calendars, busy = calendar_inputs(None)
         if check_calendar and preview_calendars is not None:
             preview_calendars.extend(calendars)
         self._input_signature_context = (signature, alternatives)
@@ -1763,6 +1788,15 @@ class ClosedBetaApplication:
                         if background:
                             return self.reply('Для сверки прерванной записи открой /update_schedule.')
                         return self.updates.preview_partial_checkpoint(operation, signature, now)
+            elif not background and not operations:
+                config = getattr(self.adapter, 'config', None) or {}
+                # The pilot uses read-only, noninteractive initialization. Keep
+                # legacy adapters that can create calendars or prompt in order.
+                read_only_init = (config.get('initialize_calendar') is False
+                                  and config.get('allow_interactive_auth') is False)
+                if self.adapter.is_initialized or read_only_init:
+                    planning_window = self._planning_window()
+                    tpu_prefetch = self._prefetch_active_tpu_export()
             settings, now, events, signature, busy = self._inputs(
                 preview_calendars=preview_calendars, read_calendars=read_calendars,
                 planning_window=planning_window, first_availability_pages=first_availability_pages,
@@ -1833,7 +1867,8 @@ class ClosedBetaApplication:
                 planner = AdaptivePreparationService(settings.profile, preparation_minutes=estimates) if estimates else AdaptivePreparationService(settings.profile)
                 operation = planner.build_draft(
                     [event for event in events if now <= event.start_time < settings.profile.planning_horizon_end(now)],
-                    now=now + timedelta(minutes=15), fixed_commitments=commitments)
+                    now=now + timedelta(minutes=15), fixed_commitments=commitments,
+                    placement_cache=None if background else self._initial_preparation_placement)
             operation.blocks = self.learning.enrich_blocks(operation.blocks)
             operation.content_hash = signature
             # Write confirmed-looking blocks only after explicit approval; no

@@ -396,15 +396,15 @@ def discover_tpu_ical_url(
         ) from error
 
 
-def _tpu_event_version(component) -> bytes:
-    # Serialize with only the event's top-level export timestamps removed.
+def _tpu_event_version(component) -> list[str]:
+    # Compare canonical content lines without folding them for transport.
     comparable = copy(component)
     for field in ('DTSTAMP', 'CREATED', 'LAST-MODIFIED'):
         comparable.pop(field, None)
-    return comparable.to_ical()
+    return comparable.content_lines()
 
 
-def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
+def _merge_tpu_calendars(calendars: Iterable[Calendar], *, own_components=False) -> Calendar:
     """Combine overlapping exports without dropping distinct recurrence instances.
 
     The same UID/recurrence ID with differing lesson data is ambiguous: preserve
@@ -459,7 +459,7 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
                 if encoded in other_components:
                     continue
                 other_components.add(encoded)
-            merged.add_component(deepcopy(component))
+            merged.add_component(component if own_components else deepcopy(component))
     if merged is None:
         raise UniversityScheduleFetchError('TPU returned no calendar exports')
     return merged
@@ -585,6 +585,31 @@ def _fetch_both_weeks(candidate, timeout_seconds, session):
             finish(label)
 
 
+def _fetch_tpu_two_week_content(view_url, candidate, timeout_seconds, session):
+    calendars = _fetch_both_weeks(candidate, timeout_seconds, session)
+    with _diagnostic_stage('parse_merge', 'current+next'):
+        # The calendars were parsed for this fetch and have no other consumers.
+        combined = _merge_tpu_calendars(calendars, own_components=True)
+        _normalize_tpu_event_uids(combined, tpu_group_identity_namespace(view_url))
+        return combined.to_ical()
+
+
+def fetch_tpu_group_preview_calendar(
+    view_url: str,
+    *,
+    now: datetime | None = None,
+    timeout_seconds: float = 20.0,
+) -> tuple[bytes, Calendar]:
+    """Fetch both current academic pages and validate the exact serialized export."""
+    view_url = validate_tpu_group_page_url(view_url)
+    candidate = current_tpu_group_page_url(view_url, now or datetime.now(timezone.utc))
+    content = _fetch_tpu_two_week_content(view_url, candidate, timeout_seconds, None)
+    with _diagnostic_stage('validation', 'current+next'):
+        calendar, event_count = _parse_university_schedule(content)
+    logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d', event_count)
+    return content, calendar
+
+
 def fetch_tpu_group_schedule(
     view_url: str,
     output_path: str | Path,
@@ -612,11 +637,7 @@ def fetch_tpu_group_schedule(
     if auto_period:
         candidate = current_tpu_group_page_url(normalized_view_url, reference_time, week_one_start)
     if auto_period and export_variant_id == 2:
-        calendars = _fetch_both_weeks(candidate, timeout_seconds, session)
-        with _diagnostic_stage('parse_merge', 'current+next'):
-            combined = _merge_tpu_calendars(calendars)
-            _normalize_tpu_event_uids(combined, tpu_group_identity_namespace(normalized_view_url))
-            serialized = combined.to_ical()
+        serialized = _fetch_tpu_two_week_content(normalized_view_url, candidate, timeout_seconds, session)
         with _diagnostic_stage('validation', 'current+next'):
             result = save_university_schedule(serialized, output_path, candidate)
         if session is None:

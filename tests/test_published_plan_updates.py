@@ -1,13 +1,16 @@
 """Versioned publication updates, temporary state and synthetic providers only."""
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from services.adaptive_preparation_service import AdaptivePreparationService, DraftOperation
+from services.calendar_availability_service import CalendarBusyEvent
 from services.closed_beta_runtime import ClosedBetaApplication, PilotSource
 from services.invited_beta_runtime import InvitedBot
 from services.draft_operation_store import DraftOperationStore
@@ -378,7 +381,77 @@ def replacement_proposal(app, calendar):
     return app.pending
 
 
-def test_calendar_replacement_archives_partial_operation_and_publishes_only_after_second_consent(tmp_path):
+def test_replacement_placement_reuse_tracks_planning_inputs_and_clock(tmp_path, monkeypatch):
+    app, calendar, _, _ = setup(tmp_path)
+    settings, now, (event,), signature, _ = app._source_only_inputs()
+    now += timedelta(seconds=17)
+    calendar.calendars['replacement'] = 'Учёба'
+    operation = DraftOperation(id='replacement', blocks=[], published_plan={
+        'calendar_id': 'replacement', 'replacement_needs_publication': True, 'rows': {},
+    })
+    place_items = Mock(wraps=AdaptivePreparationService._place_items)
+    monkeypatch.setattr(AdaptivePreparationService, '_place_items', staticmethod(place_items))
+
+    def build(when=now, *, current_event=event, profile=settings, busy=(), current_operation=operation):
+        return app.updates.build(current_operation, profile, when, [current_event], signature, busy)
+
+    first = build()
+    prep_id, = set(first['rows']) - {event.id}
+    assert build(now + timedelta(seconds=1)) == first
+    assert place_items.call_count == 1
+
+    lesson, = app.learning.store.lessons()
+    app.learning.store.add_material(lesson['id'], text='Новая заметка', kind='note')
+    with_note = build()
+    assert 'Новая заметка' in with_note['rows'][prep_id]['data']['description']
+    assert place_items.call_count == 1
+
+    shifted_clock = now.replace(minute=5, second=0)
+    after_clock = build(shifted_clock)
+    assert place_items.call_count == 2
+    assert build(shifted_clock) == after_clock
+    assert place_items.call_count == 2
+
+    candidate, _ = app.updates._personal_calendar_draft(operation, settings, shifted_clock, [event], [])
+    expected, = candidate.blocks
+    assert after_clock['rows'][expected.id]['data']['dtstart'] == expected.start.isoformat()
+    busy = CalendarBusyEvent('work', 'Work', 'meeting', 'Meeting', expected.start, expected.end)
+    with_busy = build(shifted_clock, busy=[busy])
+    new_prep_id, = set(with_busy['rows']) - {event.id}
+    assert new_prep_id != expected.id
+    new_prep = with_busy['rows'][new_prep_id]['data']
+    assert (datetime.fromisoformat(new_prep['dtend']) <= busy.start
+            or datetime.fromisoformat(new_prep['dtstart']) >= busy.end)
+    assert place_items.call_count == 4
+
+    shorter = replace(settings, profile=replace(settings.profile, lecture_minutes=30))
+    assert build(shifted_clock, profile=shorter, busy=[busy])['operation']['blocks'][0]['minutes'] == 30
+    assert place_items.call_count == 5
+
+    tomorrow = timedelta(days=1)
+    moved = replace(event, start_time=event.start_time + tomorrow, end_time=event.end_time + tomorrow)
+    with_move = build(shifted_clock, current_event=moved, profile=shorter, busy=[busy])
+    assert with_move['rows'][event.id]['data']['dtstart'] == moved.start_time.isoformat()
+    assert place_items.call_count == 6
+
+    monkeypatch.setattr(app.learning.store, 'future_preparation_minutes', lambda events: {event.id: 45})
+    with_estimate = build(shifted_clock, current_event=moved, profile=shorter, busy=[busy])
+    assert with_estimate['operation']['blocks'][0]['minutes'] == 45
+    assert place_items.call_count == 7
+
+    suppressed = replace(operation, published_plan={**operation.published_plan,
+        'replacement_preferences': {'no_preparation': [event.id]},
+    })
+    assert set(build(current_operation=suppressed)['rows']) == {event.id}
+
+    deadline = event.start_time.replace(hour=6, minute=0) - timedelta(minutes=15)
+    expired = build(deadline)
+    assert set(expired['rows']) == {event.id}
+    assert 'уже прошло' in expired['operation']['no_slot_reasons'][event.id]
+    assert build(event.start_time)['rows'] == {}
+
+
+def test_calendar_replacement_archives_partial_operation_and_publishes_only_after_second_consent(tmp_path, monkeypatch):
     app, calendar, _ = crash_then_change_source(tmp_path)
     operation = next(iter(app.operations.load_all().values()))
     old = operation.published_plan['calendar_id']
@@ -408,8 +481,21 @@ def test_calendar_replacement_archives_partial_operation_and_publishes_only_afte
     assert app.classes.projection_state.rows == {'unrelated': prior['unrelated']}
     assert calendar.remote == original_events
     assert 'изменились' in app.updates.confirm_calendar_replacement(proposal)['text']
+    place_items = Mock(wraps=AdaptivePreparationService._place_items)
+    monkeypatch.setattr(AdaptivePreparationService, '_place_items', staticmethod(place_items))
+    lookup = Mock(wraps=calendar.get_event_by_uid)
+    monkeypatch.setattr(calendar, 'get_event_by_uid', lookup)
     preview = app.handle_text('101', '/weekly_preview')
     assert 'Пары: 1 · Подготовки: 1' in preview['text'], preview
+    cold_token = confirmation(preview)
+    cold_payload = deepcopy(app.pending[3])
+    cold_lookups = lookup.call_count
+    preview = app.handle_text('101', '/weekly_preview')
+    assert confirmation(preview) != cold_token
+    assert app.pending[3] == cold_payload
+    assert place_items.call_count == 1
+    assert lookup.call_count > cold_lookups > 0
+    assert not app.operations.load(operation.id).pending_plan_update
     assert calendar.remote == original_events
     response = app.handle_callback('101', confirmation(preview))
     assert 'обновлён и проверен' in response['text'], response

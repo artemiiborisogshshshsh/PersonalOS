@@ -1717,9 +1717,16 @@ class ClosedBetaApplication:
                         tpu_prefetch = self._prefetch_active_tpu_export()
                     with (tpu_prefetch[1].during_lookup() if tpu_prefetch is not None else nullcontext()):
                         if batch_availability:
-                            hints = [bound_id, *(item['id'] for item in self._last_calendar_list or () if item.get('id'))]
+                            hints = [item['id'] for item in self._last_calendar_list or () if item.get('id')]
+                            options = {}
+                            if bound_id in hints:
+                                # An unlisted binding still needs its authoritative separate probe.
+                                hints = [bound_id, *(identifier for identifier in hints if identifier != bound_id)]
+                            if (relaxed and operation.published_plan.get('rows') == {}
+                                    and callable(getattr(type(self.adapter), 'calendar_is_empty_for_preview', None))):
+                                options['replacement_id'] = bound_id
                             listed, first_availability_pages = self.adapter.prefetch_preview_availability(
-                                hints, now, settings.profile.planning_horizon_end(now))
+                                hints, now, settings.profile.planning_horizon_end(now), **options)
                             self._last_calendar_list = listed
                         else:
                             listed = self._list_visible_calendars()
@@ -1801,8 +1808,9 @@ class ClosedBetaApplication:
                         {'text': 'Восстановить календарь', 'callback_data': f'pilot:apply:{token}'},
                         {'text': 'Отмена', 'callback_data': 'pilot:cancel'},
                     ]])
-            response = self.updates.preview(operation, settings, now, events, signature, busy,
-                                            visible_calendars=preview_calendars)
+            response = self.updates.preview(
+                operation, settings, now, events, signature, busy, visible_calendars=preview_calendars,
+                replacement_empty=getattr(first_availability_pages, 'replacement_empty', None))
             bound = operation.published_plan.get('calendar_id')
             if (self.pending and self.pending[2] == 'plan-update'
                     and not any(item.get('id') == bound for item in self._last_calendar_list)):

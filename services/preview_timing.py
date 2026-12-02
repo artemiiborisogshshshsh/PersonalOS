@@ -8,6 +8,7 @@ from time import monotonic, time
 
 logger = logging.getLogger(__name__)
 stages = ContextVar('preview_stages', default=None)
+google_read_phase = ContextVar('google_read_phase', default=None)
 preview_commands = {'/weekly_preview', '/update_schedule', '/preparations', '/update_all'}
 preview_buttons = {'main:plan', 'nt:plan', 'manage:preview'}
 
@@ -39,8 +40,9 @@ def measure_preview(update):
 
     timings = {}
     counts = {}
+    google_reads = {}
     lock = Lock()
-    token = stages.set((timings, counts, lock))
+    token = stages.set((timings, counts, google_reads, lock))
     started = monotonic()
     sent = message.get('date')
     delay = round(max(0, time() - sent) * 1000) if type(sent) is int else 'unknown'
@@ -50,6 +52,7 @@ def measure_preview(update):
         stages.reset(token)
         with lock:
             timings = timings.copy()
+            google_reads = {phase: values.copy() for phase, values in google_reads.items()}
             # Hosting log viewers truncate long lines. Keep user-facing latency
             # and its principal stages ahead of individual provider requests.
             summary_stages = ('calendar_availability', 'build_plan', 'calendar_plan_check', 'source_fetch',
@@ -76,6 +79,20 @@ def measure_preview(update):
         logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d tpu_cache=%s %s',
                     command, delay, round((monotonic() - started) * 1000),
                     cache, metrics)
+        for phase, values in sorted(google_reads.items()):
+            if phase == 'discovery':
+                logger.info('Preview Google discovery mode=%s visible=%d reused=%d',
+                            'fused' if values.get('fused') else 'list', values.get('visible', 0),
+                            values.get('reused', 0))
+                continue
+            # Members count requests handed to the SDK, including application retries.
+            # HTTP attempts also see separate calls made by the SDK/auth transport.
+            logger.info('Preview Google phase=%s ms=%d calls=%d members=%d client_retries=%d '
+                        'http_attempts=%d responses=%d decoded_body_bytes=%s items=%d errors=%d http_ms=%d',
+                        phase, round(values.get('seconds', 0) * 1000), values.get('calls', 0),
+                        values.get('members', 0), values.get('retries', 0), values.get('attempts', 0),
+                        values.get('responses', 0), values.get('body_bytes', 'unknown'),
+                        values.get('items', 0), values.get('errors', 0), round(values.get('http_seconds', 0) * 1000))
 
 
 @contextmanager
@@ -93,7 +110,31 @@ def preview_stage(name):
 def record_stage(name, seconds):
     sample = stages.get()
     if sample is not None:
-        timings, counts, lock = sample
+        timings, counts, _, lock = sample
         with lock:
             timings[name] = timings.get(name, 0) + seconds
             counts[name] = counts.get(name, 0) + 1
+
+
+def record_google_read(phase, **metrics):
+    sample = stages.get()
+    if sample is not None and phase is not None:
+        _, _, google_reads, lock = sample
+        with lock:
+            values = google_reads.setdefault(phase, {})
+            for name, value in metrics.items():
+                values[name] = values.get(name, 0) + value
+
+
+@contextmanager
+def measure_google_read(phase, members):
+    if stages.get() is None:
+        yield
+        return
+    token = google_read_phase.set(phase)
+    started = monotonic()
+    try:
+        yield
+    finally:
+        google_read_phase.reset(token)
+        record_google_read(phase, seconds=monotonic() - started, calls=1, members=members)

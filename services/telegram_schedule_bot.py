@@ -597,7 +597,7 @@ class TelegramScheduleBot:
             payload = dict(chat_id=chat_id, message_id=message['message_id'], text=reply['text'],
                            reply_markup={'inline_keyboard': style_inline_keyboard(reply.get('buttons', []))})
             try:
-                response = requests.post(f'{self.base_url}/editMessageText', json=payload, timeout=10)
+                response = message_transport.get().post(f'{self.base_url}/editMessageText', json=payload, timeout=10)
                 result = response.json()
                 if isinstance(result, dict) and result.get('ok') is True:
                     return result.get('result') or message

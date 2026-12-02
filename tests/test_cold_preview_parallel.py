@@ -52,6 +52,7 @@ def test_cold_tpu_fetch_overlaps_bound_google_lookup_and_five_previews_reuse_exp
     published_user, builtin_source, monkeypatch,
 ):
     bot, app, calendar, bound_id = published_user
+    app._last_calendar_list = None
     tpu_started, google_started, release = Event(), Event(), Event()
 
     def fetch(url, now):
@@ -62,7 +63,6 @@ def test_cold_tpu_fetch_overlaps_bound_google_lookup_and_five_previews_reuse_exp
         return ICS
 
     def lookup(hints, start, end):
-        assert hints[0] == bound_id
         assert start < end
         google_started.set()
         assert release.wait(10)
@@ -86,21 +86,24 @@ def test_cold_tpu_fetch_overlaps_bound_google_lookup_and_five_previews_reuse_exp
     assert 'уже опубликован' in reply['text']
     assert not reply['buttons'] and app.pending is None
     fetch_export.assert_called_once()
+    assert bound_lookup.call_args.args[0] == []
     for update_id in range(104, 109):
         assert bot.process_update(envelope(update_id, text='/update_schedule')) == reply
     fetch_export.assert_called_once()
     assert bound_lookup.call_count == 6
+    assert [call.args[0] for call in bound_lookup.call_args_list[1:]] == [[bound_id]] * 5
     assert app.pending is None
 
 
 def test_google_bound_lookup_error_leaves_published_state_untouched(
     published_user, builtin_source, monkeypatch,
 ):
-    bot, app, _, bound_id = published_user
+    bot, app, _, _ = published_user
+    app._last_calendar_list = None
     snapshot = app.snapshot.path.read_bytes()
 
     def lookup(hints, _start, _end):
-        assert hints[0] == bound_id
+        assert hints == []
         raise HttpError(Response({'status': '503'}), b'{}')
 
     monkeypatch.setattr(builtin_source, '_fetch', Mock(return_value=ICS.replace(b'20260924', b'20260925')))

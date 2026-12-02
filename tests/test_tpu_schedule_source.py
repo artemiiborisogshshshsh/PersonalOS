@@ -88,6 +88,7 @@ def test_existing_cached_export_does_not_bypass_requested_two_week_range():
         ('POST', action): response(f'{{"url":"{ICAL_URL}"}}'.encode()),
     })
     assert discover_tpu_ical_url(VIEW_URL, session=session, export_variant_id=2) == ICAL_URL
+    assert session.urls == [VIEW_URL, SOURCE_URL, action]
     assert session.post_data['GroupExportForm[variant_id]'] == '2'
 
 
@@ -184,6 +185,25 @@ def test_repeated_tpu_fetches_with_random_uids_produce_identical_schedule_identi
 
     assert first_uid == second_uid
     assert first.content_hash == second.content_hash
+
+
+def test_single_export_does_not_replace_snapshot_if_uid_normalization_fails(tmp_path):
+    duplicate = Calendar.from_ical(ics_payload())
+    second_event = Calendar.from_ical(ics_payload()).walk('VEVENT')[0]
+    second_event['UID'] = 'regenerated'
+    duplicate.add_component(second_event)
+    session = FakeSession({
+        VIEW_URL: response(b'<a data-source="/app/modal/source.html?class=export&amp;kalendar=nUgbIg">'),
+        SOURCE_URL: response(f'<a href="{ICAL_URL}">download</a>'.encode()),
+        ICAL_URL: response(duplicate.to_ical()),
+    })
+    path = tmp_path / 'schedule.ics'
+    path.write_bytes(b'known snapshot')
+
+    with pytest.raises(UniversityScheduleFetchError, match='indistinguishable'):
+        fetch_tpu_group_schedule(VIEW_URL, path, session=session)
+
+    assert path.read_bytes() == b'known snapshot'
 
 
 def _semantic_tpu_calendar(uid, *, summary='Архитектура ИС (ЛБ)', location='Ауд. 101',

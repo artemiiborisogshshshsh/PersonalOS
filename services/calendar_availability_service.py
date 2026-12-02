@@ -63,7 +63,7 @@ class CalendarAvailabilityService:
         calendars = [calendar for calendar in calendars if calendar.get('id')]
         grouped = None
         if calendars and callable(getattr(type(self.calendar_adapter), 'list_availability_events', None)):
-            options = {'first_pages': first_pages} if first_pages else {}
+            options = {'first_pages': first_pages} if first_pages is not None else {}
             grouped = self.calendar_adapter.list_availability_events(
                 [calendar['id'] for calendar in calendars], start, end, **options)
         for calendar in calendars:

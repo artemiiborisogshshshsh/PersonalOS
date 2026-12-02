@@ -1,13 +1,16 @@
 """Update 1 acceptance through the active transport and synthetic providers."""
 from copy import deepcopy
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from googleapiclient.http import HttpRequest
 from httplib2 import Response
 
-from adapters.google_calendar_adapter import GoogleCalendarAdapter, CalendarReadUnavailable
+from adapters.google_calendar_adapter import CalendarReadRequest, GoogleCalendarAdapter, CalendarReadUnavailable
 from services.closed_beta_runtime import ClosedBetaApplication, PilotSource
 from services.invited_beta_runtime import InvitedBot
 from services.image_schedule import ImageScheduleError, ImageScheduleReader
@@ -109,12 +112,20 @@ class BatchService:
         self._http = Mock()
         self.batches = 0
         self.fault = None
+        self.pages = {}
+        self.round_trips = []
 
     def events(self):
         return self
 
     def list(self, **kwargs):
-        return ('uid', kwargs['iCalUID'])
+        if 'iCalUID' in kwargs:
+            return ('uid', kwargs['iCalUID'])
+        token = kwargs.get('pageToken')
+        def execute():
+            self.round_trips.append([('page', token)])
+            return self.pages[token]
+        return SimpleNamespace(key=('page', token), execute=execute)
 
     def get(self, **kwargs):
         return ('id', kwargs['eventId'])
@@ -125,11 +136,20 @@ class BatchService:
             def __init__(self):
                 self.entries = []
             def add(self, request, *, request_id, callback):
-                self.entries.append((request, request_id, callback))
+                self.entries.append((getattr(request, 'key', request), request_id, callback))
             def execute(self):
                 service.batches += 1
+                assert len(self.entries) <= 100
+                service.round_trips.append([key for key, _, _ in self.entries])
                 for (kind, value), request_id, callback in reversed(self.entries):
                     error = None
+                    if kind == 'page':
+                        page = service.pages[value]
+                        if isinstance(page, Exception):
+                            callback(request_id, None, page)
+                        elif page is not None:
+                            callback(request_id, page, None)
+                        continue
                     event = {'id': value, 'iCalUID': value}
                     result = {'items': [event]} if kind == 'uid' else event
                     if service.fault == 'contradictory_uid' and kind == 'uid':
@@ -353,16 +373,66 @@ def test_preview_collection_uses_exact_reads_only_for_unproven_rows(monkeypatch)
         {'items': [recurring]},
         {'items': [one, duplicate]},
     ]
-    exact = Mock(side_effect=[{'uid2': (recurring, recurring), 'missing': (None, None)},
-                              RuntimeError('duplicate UID')])
+    exact = Mock(side_effect=[{'uid2': (recurring, recurring)}, RuntimeError('duplicate UID')])
     monkeypatch.setattr(adapter, 'get_event_pairs', exact)
-    assert adapter.get_preview_event_pairs('cal', {'uid1': 'id1', 'uid2': 'id2', 'missing': None}) == {
-        'uid1': (one, one), 'uid2': (recurring, recurring), 'missing': (None, None),
+    assert adapter.get_preview_event_pairs('cal', {'uid1': 'id1', 'uid2': 'id2'}) == {
+        'uid1': (one, one), 'uid2': (recurring, recurring),
     }
-    exact.assert_called_once_with('cal', {'uid2': 'id2', 'missing': None})
+    exact.assert_called_once_with('cal', {'uid2': 'id2'})
     assert execute.call_count == 2
     with pytest.raises(RuntimeError, match='duplicate UID'):
         adapter.get_preview_event_pairs('cal', {'uid1': 'id1'})
+
+
+@pytest.mark.parametrize(('ordinary_count', 'archived_count'), [(0, 40), (30, 20), (1, 50)])
+def test_preview_batches_known_exact_reads_and_only_scans_for_ordinary_rows(ordinary_count, archived_count):
+    adapter = GoogleCalendarAdapter()
+    service = adapter.service = BatchService()
+    archived = {f'archived-{i}': f'saved-{i}' for i in range(archived_count)}
+    ordinary = {f'active-{i}': f'active-{i}' for i in range(ordinary_count)}
+    active_rows = {uid: {'iCalUID': uid, 'id': ident, 'status': 'confirmed'} for uid, ident in ordinary.items()}
+    service.pages[None] = {'items': [*active_rows.values(),
+        {'iCalUID': 'archived-0', 'id': 'saved-0', 'status': 'confirmed'}]}
+    service.fault = 'missing_id'
+    pairs = adapter.get_preview_event_pairs('cal', {**ordinary, **archived, 'new': None}, exact_uids=archived)
+    assert all(pairs[uid] == (row, row) for uid, row in active_rows.items())
+    assert all(pairs[uid] == ({'iCalUID': uid, 'id': uid}, None) for uid in [*archived, 'new'])
+    expected = [('uid', 'new')] + [('uid', uid) for uid in archived] + [('id', ident) for ident in archived.values()]
+    if ordinary:
+        expected.append(('page', None))
+    assert len(service.round_trips) == (3 if archived_count == 50 else 1)
+    assert sorted(key for trip in service.round_trips for key in trip) == sorted(expected)
+
+
+@pytest.mark.parametrize('missing_callback', [False, True])
+def test_mixed_preview_requires_the_collection_page_even_when_exact_reads_succeed(missing_callback):
+    adapter = GoogleCalendarAdapter()
+    service = adapter.service = BatchService()
+    service.pages[None] = None if missing_callback else HttpError(Response({'status': '404'}), b'unavailable')
+    with pytest.raises(KeyError if missing_callback else HttpError):
+        adapter.get_preview_event_pairs('cal', {'ordinary': 'id', 'new': None})
+    assert len(service.round_trips) == 1
+
+
+@pytest.mark.parametrize('request_builder', [CalendarReadRequest, HttpRequest])
+@pytest.mark.parametrize('recovers', [False, True])
+def test_preview_retries_collection_get_only_once_per_attempt(monkeypatch, request_builder, recovers):
+    from services.sync_retry import retry_read
+    monkeypatch.setattr('adapters.google_calendar_adapter.retry_read',
+                        lambda action, **kwargs: retry_read(action, sleep=lambda _: None, **kwargs))
+    transport = Mock(spec=['request', 'close'])
+    failed = (Response({'status': '503'}), b'{}')
+    ok = (Response({'status': '200'}), b'{"items":[{"id":"id","iCalUID":"uid","status":"confirmed"}]}')
+    transport.request.side_effect = [failed, ok] if recovers else [failed] * 101
+    adapter = GoogleCalendarAdapter()
+    adapter.service = build('calendar', 'v3', http=transport, requestBuilder=request_builder,
+                            cache_discovery=False, static_discovery=True)
+    if recovers:
+        assert adapter.get_preview_event_pairs('cal', {'uid': 'id'})['uid'][0]['id'] == 'id'
+    else:
+        with pytest.raises(HttpError):
+            adapter.get_preview_event_pairs('cal', {'uid': 'id'})
+    assert transport.request.call_count == (2 if recovers else 10)
 
 
 def test_preview_reuses_calendar_baseline_for_existing_rows(tmp_path, monkeypatch):
@@ -379,8 +449,29 @@ def test_preview_reuses_calendar_baseline_for_existing_rows(tmp_path, monkeypatc
     monkeypatch.setattr(calendar, 'get_event_pairs', read_pairs, raising=False)
     monkeypatch.setattr(calendar, 'get_preview_event_pairs',
                         lambda cal, identities, **_: read_pairs(cal, identities), raising=False)
-    move(content)
+    list_calendars = Mock(wraps=calendar.list_visible_calendars)
+    list_events = Mock(wraps=calendar.list_events_in_calendar)
+    monkeypatch.setattr(calendar, 'list_visible_calendars', list_calendars)
+    monkeypatch.setattr(calendar, 'list_events_in_calendar', list_events)
     writes = list(calendar.writes)
-    assert 'Обновление плана' in app.handle_text('101', '/weekly_preview')['text']
+
+    assert 'Изменений и повторных записей нет' in app.handle_text('101', '/weekly_preview')['text']
+    list_calendars.assert_called_once_with()
+    calls.clear()
+    list_calendars.reset_mock()
+    list_events.reset_mock()
+
+    move(content)
+    calendar.calendars['Личное'] = 'Личное'
+    preview = app.handle_text('101', '/update_schedule')
+    assert 'Обновление плана' in preview['text']
+    list_calendars.assert_called_once_with()
+    assert {call.args[0] for call in list_events.call_args_list} == set(calendar.calendars)
     assert len(calls) == 1 and calls[0].keys() == baseline.keys()
     assert calendar.writes == writes
+
+    list_calendars.reset_mock()
+    list_calendars.return_value = []
+    result = app.handle_callback('101', confirmation(preview))
+    assert 'Опубликованный календарь недоступен' in result['text']
+    assert list_calendars.called and calendar.writes == writes

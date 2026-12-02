@@ -23,6 +23,7 @@ from models import (
     UniversityEvent,
     UniversityEventStatus,
 )
+from services.preview_timing import preview_stage
 from services.attendance_service import AttendanceRuleService, UniversityEventChangeType
 from services.attendance_preferences import AttendancePreferenceStore, course_name, lab_slot_key
 
@@ -30,6 +31,7 @@ from services.attendance_preferences import AttendancePreferenceStore, course_na
 @dataclass(frozen=True)
 class UniversityReconciliationResult:
     changed: bool
+    source_events: list[UniversityEvent]
     personal_events: list[PersonalUniversityEvent]
     review_events: list[PersonalUniversityEvent]
     created_count: int
@@ -51,13 +53,18 @@ class UniversitySnapshotStore:
     def personal_events(self) -> list[PersonalUniversityEvent]:
         return self._load()["personal_events"]
 
-    def personal_events_with_preferences(self, preferences: AttendancePreferenceStore, events=None):
+    def personal_events_with_preferences(self, preferences: AttendancePreferenceStore, events=None, *, source_events=None):
         """Read current settings without rewriting frozen source or lesson history."""
-        state = self._load()
-        by_uid = {item.uid: item for item in state['source_events']}
+        if events is None or source_events is None:
+            state = self._load()
+            if events is None:
+                events = state['personal_events']
+            if source_events is None:
+                source_events = state['source_events']
+        by_uid = {item.uid: item for item in source_events}
         event_types = {'lecture': EventType.LECTURE, 'practical': EventType.PRACTICAL, 'lab': EventType.LAB}
         projected = []
-        for event in state['personal_events'] if events is None else events:
+        for event in events:
             source = by_uid.get(event.university_event_uid)
             preference = preferences.subjects.get(course_name(source or event.title))
             if preference is None:
@@ -106,6 +113,7 @@ class UniversitySnapshotStore:
                        identity_namespace=state.get('identity_namespace'))
         return personal_events
 
+    @preview_stage('snapshot_reconcile')
     def reconcile(
         self,
         verified_events: Iterable[UniversityEvent],
@@ -115,6 +123,7 @@ class UniversitySnapshotStore:
         identity_namespace: str | None = None,
         published_personal_ids: Iterable[str] = (),
         moved_lab_origins: dict[str, tuple[str, str, str]] | None = None,
+        *, loaded_state=None,
     ) -> UniversityReconciliationResult:
         """Apply a verified source snapshot without mutating the source.
 
@@ -145,7 +154,7 @@ class UniversitySnapshotStore:
                     "University source snapshot does not cover the requested planning horizon"
                 )
 
-        state = self._load()
+        state = self._load() if loaded_state is None else loaded_state
         old_events = state["source_events"]
         identity_aliases = state["identity_aliases"]
         published_ids = set(published_personal_ids)
@@ -317,6 +326,7 @@ class UniversitySnapshotStore:
         ]
         return UniversityReconciliationResult(
             changed=changed,
+            source_events=new_events,
             personal_events=list(personal_events),
             review_events=review_events,
             created_count=len(created),
@@ -509,7 +519,7 @@ class UniversitySnapshotStore:
                 mode="w", encoding="utf-8", dir=self.path.parent, delete=False,
                 prefix=f".{self.path.name}.", suffix=".tmp",
             ) as output:
-                json.dump(payload, output, ensure_ascii=False, sort_keys=True)
+                output.write(json.dumps(payload, ensure_ascii=False, sort_keys=True))
                 temporary = Path(output.name)
             os.replace(temporary, self.path)
         finally:

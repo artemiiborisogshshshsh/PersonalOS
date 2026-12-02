@@ -7,6 +7,7 @@ send API, so a crash between sending and acknowledging can still redeliver.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, time, timedelta, timezone
@@ -51,6 +52,23 @@ def _dt(value, zone=None):
     return result
 
 
+def default_lesson_deadlines(lessons):
+    """Find the next attended session of the same course and type."""
+    groups = {}
+    for row in lessons:
+        if row['active'] and not row.get('attendance_opt_out'):
+            key = (row['course'].casefold(), row['event_type'])
+            groups.setdefault(key, {}).setdefault(_dt(row['start']), row['start'])
+    ordered = {key: sorted(starts) for key, starts in groups.items()}
+    for row in lessons:
+        if row['due_explicit']:
+            continue
+        key = (row['course'].casefold(), row['event_type'])
+        starts = ordered.get(key, ())
+        index = bisect_right(starts, _dt(row['start']))
+        yield row, groups[key][starts[index]] if index < len(starts) else None
+
+
 class LearningLifecycleStore:
     VERSION = 1
 
@@ -82,7 +100,7 @@ class LearningLifecycleStore:
             raise ValueError('Learning state must not use symlinks')
 
     @contextmanager
-    def _transaction(self, *, write=True):
+    def _transaction(self, *, write=True, lesson_changes=None):
         with self._lock:
             self._safe_path()
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,7 +109,8 @@ class LearningLifecycleStore:
                 raise ValueError('Learning lock must not be a symlink')
             with lock_path.open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                if self.path.exists():
+                exists = self.path.exists()
+                if exists:
                     state = json.loads(self.path.read_text(encoding='utf-8'))
                     if state.get('version') != self.VERSION or state.get('user_id') != self.user_id:
                         raise ValueError('Invalid learning state version or owner')
@@ -99,19 +118,25 @@ class LearningLifecycleStore:
                     state = {'version': self.VERSION, 'user_id': self.user_id,
                              'secret': uuid4().hex, 'lessons': {}, 'blocks': {},
                              'notifications': {}, 'course_durations': {}, 'context': None}
-                before = (deepcopy(state['lessons']), deepcopy(state['course_durations']))
+                if write and lesson_changes is None:
+                    before = (deepcopy(state['lessons']), deepcopy(state['course_durations']))
                 yield state
                 if write:
-                    if before != (state['lessons'], state['course_durations']):
+                    # The source merge already tracks every lesson it changes.
+                    changed = (bool(lesson_changes) if lesson_changes is not None
+                               else before != (state['lessons'], state['course_durations']))
+                    if changed:
                         # Domain change and dirty marker commit in one document.
                         # A crash before the dialogue outbox cannot lose sync.
                         state['calendar_revision'] = state.get('calendar_revision', 0) + 1
+                    elif lesson_changes is not None and exists:
+                        return
                     temporary = None
                     try:
                         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.path.parent,
                                                 prefix='.learning.', suffix='.tmp', delete=False) as output:
                             temporary = Path(output.name)
-                            json.dump(state, output, ensure_ascii=False, indent=2)
+                            output.write(json.dumps(state, ensure_ascii=False))
                             output.flush()
                             os.fsync(output.fileno())
                         os.replace(temporary, self.path)
@@ -141,6 +166,21 @@ class LearningLifecycleStore:
     def lessons(self):
         with self._transaction(write=False) as state:
             return deepcopy(sorted(state['lessons'].values(), key=lambda lesson: lesson['start']))
+
+    def lessons_with_materials(self, source_personal_ids):
+        """Read the lesson details needed to enrich the requested source rows."""
+        with self._transaction(write=False) as state:
+            selected = {}
+            for lesson in state['lessons'].values():
+                source_id = lesson.get('source_personal_id')
+                if source_id not in source_personal_ids:
+                    continue
+                previous = selected.get(source_id)
+                # Preserve the last matching lesson from the chronological view.
+                if previous is None or previous['start'] <= lesson['start']:
+                    selected[source_id] = lesson
+            return deepcopy({source_id: lesson for source_id, lesson in selected.items()
+                             if lesson['materials']})
 
     def get_lesson(self, lesson_id):
         with self._transaction(write=False) as state:
@@ -187,7 +227,8 @@ class LearningLifecycleStore:
                          'auto_preparation': metadata.get('auto_preparation') is not False})
         if len({row['source_uid'] for row in rows}) != len(rows):
             raise ValueError('Duplicate source lesson identity')
-        with self._transaction() as state:
+        changed = []
+        with self._transaction(lesson_changes=changed) as state:
             lookup = {uid: lesson for lesson in state['lessons'].values()
                       for uid in lesson.get('source_aliases', [lesson['source_uid']])}
             personal_lookup = {lesson.get('source_personal_id'): lesson for lesson in state['lessons'].values()
@@ -195,7 +236,6 @@ class LearningLifecycleStore:
             for old, new in (aliases or {}).items():
                 if old in lookup and new not in lookup:
                     lookup[new] = lookup[old]
-            changed = []
             seen = set()
             for row in rows:
                 lesson = lookup.get(row['source_uid']) or personal_lookup.get(row['source_personal_id'])
@@ -223,15 +263,7 @@ class LearningLifecycleStore:
                     lesson['active'] = False
                     lesson['revision'] += 1
                     changed.append(lesson)
-            for lesson in state['lessons'].values():
-                if lesson['due_explicit']:
-                    continue
-                following = [other for other in state['lessons'].values()
-                             if other['active'] and not other.get('attendance_opt_out')
-                             and other['course'].casefold() == lesson['course'].casefold()
-                             and other['event_type'] == lesson['event_type']
-                             and _dt(other['start']) > _dt(lesson['start'])]
-                deadline = min(following, key=lambda other: _dt(other['start']))['start'] if following else None
+            for lesson, deadline in default_lesson_deadlines(state['lessons'].values()):
                 if lesson['due_at'] != deadline:
                     lesson['due_at'] = deadline
                     if lesson not in changed:

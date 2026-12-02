@@ -4,6 +4,9 @@ from __future__ import annotations
 import requests
 from googleapiclient.errors import HttpError
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from contextvars import copy_context
 import asyncio
 import logging
 import os
@@ -13,6 +16,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from icalendar import Calendar as ICalendar
@@ -20,21 +24,26 @@ from icalendar import Calendar as ICalendar
 from models import EventType, PersonalAttendanceRule, PersonalEventState, UniversityEvent, UniversityEventStatus
 from scripts.parse_ics import parse_ics
 from services.preview_timing import logger as preview_logger, preview_stage
-from services.adaptive_preparation_service import AdaptivePreparationService, DraftCalendarProjector
+from services.adaptive_preparation_service import (
+    AdaptivePreparationService, DraftCalendarProjector, PreparationPlacementCache,
+)
 from services.attendance_preferences import AttendancePreferenceStore, SubjectAttendancePreference, course_name, lab_slot_key
 from services.attendance_service import AttendanceRuleService
 from services.calendar.personal_event_sync_service import PersonalEventSyncService
 from services.calendar.projection_state import CalendarProjectionState
-from services.calendar_availability_service import CalendarAvailabilityService
+from services.calendar_availability_service import CalendarAvailabilityService, calendars_with_binding
 from services.draft_operation_store import DraftOperationStore
 from services.onboarding_service import OnboardingStep, OnboardingStore, TelegramOnboardingService
 from services.product_state import UserProductStateStore
 from services.published_plan_updates import PlanConflict, PublishedPlanUpdates, decode, digest, unplaced_preparation_lines
-from services.class_calendar_recovery import inspect_recovery, apply_recovery, saved_row
+from services.class_calendar_recovery import inspect_recovery, apply_recovery, journal_path as class_recovery_path, saved_row
 from services.schedule_source_service import ScheduleSourceService
 from services.telegram_onboarding_handler import TelegramOnboardingHandler
 from services.telegram_schedule_bot import TelegramScheduleBot
-from services.tpu_preview_cache import reuse_tpu_preview, tpu_preview_cache
+from services.tpu_preview_cache import (
+    is_tpu_display_observation, shared_tpu_observation, tpu_background_wave, tpu_preview_cache,
+    use_prefetched_tpu_read,
+)
 from services.tpu_schedule_source import fetch_tpu_group_schedule, tpu_group_identity_namespace
 from services.university_schedule_source import UniversityScheduleFetchError
 from services.university_snapshot_store import UniversitySnapshotStore, ProtectedHistoryConflict
@@ -168,19 +177,24 @@ class PilotSource(ScheduleSourceService):
     def __init__(self, state_store, fetcher=fetch_tpu_group_schedule):
         super().__init__(state_store)
         self.fetcher = fetcher
+        self._parsed_export = (None, ())
+
+    def prefetch_export(self, source):
+        if source.kind == 'tpu_group_page' and self.fetcher is fetch_tpu_group_schedule:
+            return tpu_preview_cache.prefetch(source.location, self._fetch)
+        return None
 
     def _read(self, source):
         if source.kind == 'local_file':
             content = Path(source.location).read_bytes()
-            self._preview(source, content)
-            return content
-        if source.kind != 'tpu_group_page':
+        elif source.kind != 'tpu_group_page':
             raise ValueError('Only TPU is supported in this pilot')
-        if self.fetcher is fetch_tpu_group_schedule and reuse_tpu_preview.get():
-            content = tpu_preview_cache.get(source.location, self._fetch)
+        elif self.fetcher is fetch_tpu_group_schedule:
+            content = tpu_preview_cache.read(source.location, self._fetch)
         else:
             content = self._fetch(source.location)
-        self._preview(source, content)
+        if content != self._parsed_export[0]:
+            self._preview(source, content)
         return content
 
     def _fetch(self, location, now=None):
@@ -192,15 +206,20 @@ class PilotSource(ScheduleSourceService):
 
     def events(self, source):
         content = self._read(source)
+        cached_content, events = self._parsed_export
+        if content == cached_content:
+            return [replace(event) for event in events]
         with TemporaryDirectory(prefix='personalos-parse-') as directory:
             path = Path(directory) / 'schedule.ics'
             path.write_bytes(content)
-            return [UniversityEvent(
+            events = [UniversityEvent(
                 uid=row['uid'], summary=row['summary'], description=row['description'],
                 location=row['location'], dtstart=row['dtstart'], dtend=row['dtend'],
                 event_type=EventType.from_string(row['event_type'] or ''), is_group_event=True,
                 status=UniversityEventStatus.from_string(row['status']), sequence=row['sequence'],
             ) for row in parse_ics(path)]
+        self._parsed_export = (content, events)
+        return [replace(event) for event in events]
 
 
 class ClosedBetaApplication:
@@ -239,6 +258,7 @@ class ClosedBetaApplication:
         self.now = now or (lambda: datetime.now(ZoneInfo(self.profile.load().profile.timezone)))
         self.pending = None
         self._last_calendar_list = None
+        self._initial_preparation_placement = PreparationPlacementCache()
         self._schedule_delivery_check_after = None
         self.image_pending = None
         self.image_editing = False
@@ -510,11 +530,25 @@ class ClosedBetaApplication:
         return {'text': text, 'buttons': buttons or []}
 
     def _connected(self):
-        if not self.adapter.is_initialized and not asyncio.run(self.adapter.initialize()):
-            return False
+        return self._connection_calendars() is not None
+
+    def _initialize_calendar(self):
+        return self.adapter.is_initialized or asyncio.run(self.adapter.initialize())
+
+    def _connection_calendars(self, *, abandon=None):
+        if abandon is not None and abandon.is_set():
+            return None
+        if not self._initialize_calendar():
+            return None
+        if abandon is not None and abandon.is_set():
+            return None
+        return self._list_visible_calendars()
+
+    def _list_visible_calendars(self):
         # The pilot adapter authenticates without creating a calendar.
-        self._last_calendar_list = self.adapter.list_visible_calendars()
-        return True
+        calendars = self.adapter.list_visible_calendars()
+        self._last_calendar_list = calendars
+        return calendars
 
     def _calendar_disconnected(self):
         token_path = getattr(self.adapter, 'token_path', None)
@@ -809,11 +843,14 @@ class ClosedBetaApplication:
         lines.extend(unplaced_preparation_lines(getattr(current, 'no_slot_reasons', {}), after, timezone_name))
         return '\n'.join(lines)
 
+    @tpu_background_wave()
     def _refresh_background_schedule(self, timezone_name):
         operations = list(self.operations.load_all().values())
         if not self.updates or len(operations) != 1 or operations[0].status != 'confirmed':
             return
         old = operations[0]
+        if old.published_plan.get('partial_checkpoint_review_required'):
+            return
         if old.pending_plan_update.get('kind') == 'learning':
             raise PlanConflict('Сначала нужно завершить сохранение материалов в Google Calendar.')
         previous_pending, self.pending = self.pending, None
@@ -1222,22 +1259,82 @@ class ClosedBetaApplication:
             return self.reply('Не удалось проверить настройки. Повтори /start; Calendar не изменялся.')
         return self.reply('Эта кнопка больше не поддерживается. Открой /weekly_preview.')
 
+    def _planning_window(self):
+        settings = self.profile.load()
+        return settings, self.now().astimezone(ZoneInfo(settings.profile.timezone))
+
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
-                check_calendar=True):
+                check_calendar=True, preview_calendars=None, read_calendars=None,
+                planning_window=None, first_availability_pages=None, tpu_prefetch=None):
+        """Fill the optional preview list from this request's connection check."""
         self._input_signature_context = None
         self.verified_tpu_moves = {}
         self.started_tpu_moves = {}
-        settings = self.profile.load()
-        zone = ZoneInfo(settings.profile.timezone)
-        now = self.now().astimezone(zone)
+        settings, now = planning_window or self._planning_window()
+        zone = now.tzinfo
+        def source_inputs():
+            with preview_stage('source_inputs'):
+                return self._reconcile_plan_inputs(settings, zone, now, allow_source_review,
+                                                   allow_replacement_review, tpu_prefetch)
+
+        def calendar_inputs(calendars, abandon=None):
+            if calendars is None:
+                with preview_stage('calendar_discovery'):
+                    calendars = self._connection_calendars(abandon=abandon)
+                if calendars is None:
+                    raise CalendarNotConnected()
+            if abandon is not None and abandon.is_set():
+                return calendars, []
+            with preview_stage('calendar_availability'):
+                service = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
+                busy = service.load(now, settings.profile.planning_horizon_end(now),
+                                    calendars=calendars, first_pages=first_availability_pages)
+            return calendars, busy
+
+        if check_calendar and (read_calendars is not None or tpu_prefetch is not None):
+            # Only this worker touches the Calendar transport until we join.
+            # An unpublished preview discovers calendars while the TPU read runs.
+            abandon = Event() if read_calendars is None else None
+
+            def read_calendar():
+                with tpu_prefetch[1].during_lookup() if abandon is not None else nullcontext():
+                    return calendar_inputs(read_calendars, abandon)
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                future = worker.submit(copy_context().run, read_calendar)
+                try:
+                    # Preserve the unpublished path's source-before-Calendar error order.
+                    events, signature, alternatives, verified_moves = source_inputs()
+                except BaseException:
+                    if abandon is not None:
+                        abandon.set()
+                        future.cancel()
+                    raise
+                with preview_stage('availability_wait'):
+                    calendars, busy = future.result()
+        else:
+            events, signature, alternatives, verified_moves = source_inputs()
+            busy = []
+            if check_calendar:
+                calendars, busy = calendar_inputs(None)
+        if check_calendar and preview_calendars is not None:
+            preview_calendars.extend(calendars)
+        self._input_signature_context = (signature, alternatives)
+        self.verified_tpu_moves = verified_moves
+        return settings, now, events, signature, busy
+
+    def _reconcile_plan_inputs(self, settings, zone, now, allow_source_review, allow_replacement_review,
+                               tpu_prefetch=None):
         state = self.source.state_store.load(self.account.id)
         source = state.sources[state.active_source_id]
-        with preview_stage('source_fetch'):
+        prefetched_read = tpu_prefetch[1] if tpu_prefetch is not None and tpu_prefetch[0] == source else None
+        with preview_stage('source_fetch'), use_prefetched_tpu_read(prefetched_read):
             raw = self._source_events(source)
         def local(value):
             return value.astimezone(zone) if value.tzinfo else value.replace(tzinfo=zone)
         raw = [replace(event, dtstart=local(event.dtstart), dtend=local(event.dtend)) for event in raw]
-        if not self.snapshot._load()['source_events']:
+        snapshot = self.snapshot._load()
+        if not snapshot['source_events']:
             self.handler.initialize_attendance_defaults(raw)
         prefs = AttendancePreferenceStore.load(self.directory / 'attendance_preferences.json')
         operations = list(self.operations.load_all().values()) if self.updates else []
@@ -1251,7 +1348,6 @@ class ClosedBetaApplication:
             recovery_history = base.get('recovery_history', {})
             historical.update(uid for uid, item in recovery_history.items()
                               if item.get('row', {}).get('kind') == 'class')
-            snapshot = self.snapshot._load()
             saved_events = {event.id: event for event in snapshot['personal_events']}
             saved_sources = {event.uid: event for event in snapshot['source_events']}
             source_namespace = (tpu_group_identity_namespace(source.location)
@@ -1402,7 +1498,7 @@ class ClosedBetaApplication:
                 data = row.get('data', {})
                 if data.get('system_source_event_id'):
                     published_source_ids.add(data['system_source_event_id'])
-        prior_personal_ids = {event.id for event in self.snapshot.personal_events()}
+        prior_personal_ids = {event.id for event in snapshot['personal_events']}
         try:
             result = self.snapshot.reconcile(raw, AttendanceRuleService(PersonalAttendanceRule(
                 id='pilot-attendance', description='Pilot attendance',
@@ -1411,6 +1507,7 @@ class ClosedBetaApplication:
                 protected_personal_ids=historical,
                 published_personal_ids=published_ids,
                 moved_lab_origins=moved_lab_origins,
+                loaded_state=snapshot,
                 identity_namespace=(tpu_group_identity_namespace(source.location)
                                    if source.kind == 'tpu_group_page' else None))
         except ProtectedHistoryConflict as error:
@@ -1518,15 +1615,16 @@ class ClosedBetaApplication:
                 raise PlanConflict('Есть исчезнувшие или отменённые занятия. Эта команда не выполняла запись. Открой /review_missing.')
         elif unresolved:
             raise ValueError('Source change needs operator review')
-        preferred = self.learning.preference_events(result.personal_events)
-        self.learning.store.reconcile_lessons(preferred)
+        preferred = self.snapshot.personal_events_with_preferences(prefs, result.personal_events, source_events=result.source_events)
+        with preview_stage('lesson_reconcile'):
+            self.learning.store.reconcile_lessons(preferred)
         signature_candidates = self.learning.enrich_events([
             event for event in preferred if event.id not in excluded_unpublished
             and (not self.updates or event.id not in historical)])
         events = [event for event in signature_candidates
                   if event.id not in ended_unpublished_reviews and event.end_time > now]
         horizon_end = settings.profile.planning_horizon_end(now)
-        reconciled_source = self.snapshot._load()['source_events'] if self.updates else []
+        reconciled_source = result.source_events if self.updates else []
 
         def input_signature(eligible):
             # Keep the existing two hash schemas byte-for-byte compatible.
@@ -1567,17 +1665,7 @@ class ClosedBetaApplication:
                        for event in restored):
                     continue
                 alternatives.add(input_signature(eligible))
-        if check_calendar:
-            with preview_stage('calendar_availability'):
-                if not self._connected():
-                    raise CalendarNotConnected()
-                availability = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                busy = availability.load(now, settings.profile.planning_horizon_end(now))
-        else:
-            busy = []
-        self._input_signature_context = (signature, alternatives)
-        self.verified_tpu_moves = verified_moves
-        return settings, now, events, signature, busy
+        return events, signature, alternatives, verified_moves
 
     def signature_matches(self, expected, actual):
         """Recognize only hashes proven by the latest successful fresh inputs."""
@@ -1585,21 +1673,33 @@ class ClosedBetaApplication:
         return bool(context and actual == context[0]
                     and (expected == actual or expected in context[1]))
 
-    def _source_only_inputs(self, *, allow_source_review=False, allow_replacement_review=False):
+    def _source_only_inputs(self, *, allow_source_review=False, allow_replacement_review=False,
+                            tpu_prefetch=None):
         """Revalidate source decisions without an unrelated Calendar availability read."""
         return self._inputs(allow_source_review=allow_source_review,
                             allow_replacement_review=allow_replacement_review,
-                            check_calendar=False)
+                            check_calendar=False, tpu_prefetch=tpu_prefetch)
 
+    def _prefetch_active_tpu_export(self):
+        if not is_tpu_display_observation() or not isinstance(self.source, PilotSource):
+            return None
+        try:
+            state = self.source.state_store.load(self.account.id)
+            source = state.sources[state.active_source_id]
+            prefetched_read = self.source.prefetch_export(source)
+        except (KeyError, OSError, TypeError, ValueError, UniversityScheduleFetchError):
+            # Source errors belong to the authoritative read after binding is checked.
+            return None
+        return (source, prefetched_read) if prefetched_read is not None else None
+
+    @preview_stage('preview_total')
     def preview(self, *, background=False):
         denied = self.access.guard()
         if denied:
             return denied
-        # The scheduled check has already read the source directly for
-        # cancellations. Don't replace that observation with a cached preview.
-        cache_token = reuse_tpu_preview.set(not background)
         try:
-            response = self._preview_permitted(background=True) if background else self._preview_permitted()
+            with shared_tpu_observation(background=background):
+                response = self._preview_permitted(background=True) if background else self._preview_permitted()
         except UniversityScheduleFetchError:
             if background:
                 raise
@@ -1607,8 +1707,6 @@ class ClosedBetaApplication:
             _logger.warning('TPU preview unavailable; showing saved schedule')
             return self.reply('Не удалось загрузить расписание ТПУ. Сохранённые данные могут быть устаревшими. '
                               'Для обновления повтори запрос позже.\n\n' + self.access.saved_schedule_text())
-        finally:
-            reuse_tpu_preview.reset(cache_token)
         if (self.access._state().get('resume_required') and not self.pending
                 and 'Этот план уже опубликован' in response.get('text', '')):
             token = uuid4().hex
@@ -1622,10 +1720,99 @@ class ClosedBetaApplication:
         if self.onboarding.store.load().step != OnboardingStep.COMPLETE:
             return self.reply('Сначала заверши /start: Google Calendar, стиль общения, сон и дорогу.')
         operations = list(self.operations.load_all().values())
-        if self.updates and len(operations) == 1 and operations[0].pending_plan_update.get('kind') == 'learning':
-            return self.updates.sync_learning(preview_only=True)
+        operation = operations[0] if self.updates and len(operations) == 1 else None
+        bound_id = operation.published_plan.get('calendar_id') if operation else None
+        preview_calendars = []
+        read_calendars = None
+        planning_window = None
+        first_availability_pages = None
+        tpu_prefetch = None
+        relaxed = bool(operation and operation.published_plan.get('replacement_needs_publication'))
         try:
-            settings, now, events, signature, busy = self._inputs()
+            if bound_id:
+                journal = operation.pending_plan_update
+                with preview_stage('calendar_availability'), preview_stage('bound_lookup'):
+                    if not self._initialize_calendar():
+                        raise CalendarNotConnected()
+                    prefetch = getattr(type(self.adapter), 'prefetch_preview_availability', None)
+                    batch_availability = not journal and callable(prefetch)
+                    if batch_availability:
+                        planning_window = self._planning_window()
+                        settings, now = planning_window
+                    if (not background and not journal and not operation.projection_pending
+                            and not operation.pending_calendar_writes):
+                        tpu_prefetch = self._prefetch_active_tpu_export()
+                    with (tpu_prefetch[1].during_lookup() if tpu_prefetch is not None else nullcontext()):
+                        if batch_availability:
+                            hints = [item['id'] for item in self._last_calendar_list or () if item.get('id')]
+                            options = {}
+                            if bound_id in hints:
+                                # An unlisted binding still needs its authoritative separate probe.
+                                hints = [bound_id, *(identifier for identifier in hints if identifier != bound_id)]
+                            if (relaxed and operation.published_plan.get('rows') == {}
+                                    and callable(getattr(type(self.adapter), 'calendar_is_empty_for_preview', None))):
+                                options['replacement_id'] = bound_id
+                            elif (not background and operation.status == 'confirmed'
+                                  and not operation.projection_pending and not operation.pending_calendar_writes
+                                  and not relaxed and not class_recovery_path(self).exists()):
+                                rows = operation.published_plan.get('rows', {})
+                                collection_limit = getattr(type(self.adapter), 'preview_collection_limit', None)
+                                limit = self.adapter.preview_collection_limit() if callable(collection_limit) else 0
+                                if (0 < len(rows) <= limit and not operation.published_plan.get('manual_resolutions')
+                                        and all(row.get('event_id') for row in rows.values())):
+                                    options['collection_id'] = bound_id
+                            listed, first_availability_pages = self.adapter.prefetch_preview_availability(
+                                hints, now, settings.profile.planning_horizon_end(now), **options)
+                            self._last_calendar_list = listed
+                        else:
+                            listed = self._list_visible_calendars()
+                        if listed is None:
+                            raise CalendarNotConnected()
+                        with preview_stage('calendar_bound_probe'):
+                            read_calendars, accessible = calendars_with_binding(self.adapter, listed, bound_id)
+                can_replace = (callable(getattr(self.adapter, 'create_replacement_calendar', None))
+                               and not class_recovery_path(self).exists())
+                ordinary_partial = bool(journal and not journal.get('kind') and journal.get('signature'))
+                if accessible is False and (can_replace or ordinary_partial):
+                    self.pending = None
+                    if background:
+                        return self.reply('Прежний календарь недоступен. Открой /update_schedule в Telegram.')
+                    settings, now, events, signature, _ = self._source_only_inputs(
+                        allow_source_review=True, allow_replacement_review=True, tpu_prefetch=tpu_prefetch)
+                    with preview_stage('calendar_availability'):
+                        busy = CalendarAvailabilityService(self.adapter, excluded_calendar_names=()).load(
+                            now, settings.profile.planning_horizon_end(now), calendars=listed)
+                    preview_logger.info('Plan calendar unavailable direct=404 attempted=%d applied=%d',
+                                        len(journal.get('attempted', [])), len(journal.get('applied', {})))
+                    with preview_stage('build_plan'):
+                        if can_replace:
+                            return self.updates.preview_unavailable_calendar(
+                                operation, settings, now, events, busy, signature=signature)
+                        return self.updates.preview_unavailable_calendar(operation, settings, now, events, busy)
+                if journal.get('kind') == 'learning':
+                    return self.updates.sync_learning(preview_only=True)
+                if ordinary_partial:
+                    self.pending = None
+                    _, now, _, signature, _ = self._source_only_inputs(
+                        allow_source_review=True, allow_replacement_review=True)
+                    if not self.signature_matches(journal['signature'], signature):
+                        if background:
+                            return self.reply('Для сверки прерванной записи открой /update_schedule.')
+                        return self.updates.preview_partial_checkpoint(operation, signature, now)
+            elif not background and not operations:
+                config = getattr(self.adapter, 'config', None) or {}
+                # The pilot uses read-only, noninteractive initialization. Keep
+                # legacy adapters that can create calendars or prompt in order.
+                read_only_init = (config.get('initialize_calendar') is False
+                                  and config.get('allow_interactive_auth') is False)
+                if self.adapter.is_initialized or read_only_init:
+                    planning_window = self._planning_window()
+                    tpu_prefetch = self._prefetch_active_tpu_export()
+            settings, now, events, signature, busy = self._inputs(
+                preview_calendars=preview_calendars, read_calendars=read_calendars,
+                planning_window=planning_window, first_availability_pages=first_availability_pages,
+                tpu_prefetch=tpu_prefetch,
+                allow_source_review=relaxed, allow_replacement_review=relaxed)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():
                 raise
@@ -1642,7 +1829,7 @@ class ClosedBetaApplication:
                             event.id for event in events if event.state in {
                                 PersonalEventState.CONFIRMED, PersonalEventState.MOVED
                             } and now <= event.start_time < settings.profile.planning_horizon_end(now)
-                        ], signature, now)
+                        ], signature, now, read_calendars={item['id'] for item in preview_calendars if item.get('id')})
                 except PlanConflict as error:
                     if background and error.__cause__ is not None:
                         # Recovery wraps failure of the read-only calendar probe.
@@ -1666,7 +1853,17 @@ class ClosedBetaApplication:
                         {'text': 'Восстановить календарь', 'callback_data': f'pilot:apply:{token}'},
                         {'text': 'Отмена', 'callback_data': 'pilot:cancel'},
                     ]])
-            return self.updates.preview(operation, settings, now, events, signature, busy)
+            response = self.updates.preview(
+                operation, settings, now, events, signature, busy, visible_calendars=preview_calendars,
+                replacement_empty=getattr(first_availability_pages, 'replacement_empty', None),
+                identity_collection=getattr(first_availability_pages, 'identity_collection', None))
+            bound = operation.published_plan.get('calendar_id')
+            if (self.pending and self.pending[2] == 'plan-update'
+                    and not any(item.get('id') == bound for item in self._last_calendar_list)):
+                self.pending = None
+                return self.reply(response['text'] + '\nДля публикации верни прежний календарь в список '
+                                  'Google Calendar и снова открой /update_schedule.')
+            return response
         if operation and operation.content_hash != signature:
             if self.updates and operation.projection_pending:
                 return self.reply('Источник, настройки или горизонт изменились при незавершённой публикации. '
@@ -1682,7 +1879,8 @@ class ClosedBetaApplication:
                 planner = AdaptivePreparationService(settings.profile, preparation_minutes=estimates) if estimates else AdaptivePreparationService(settings.profile)
                 operation = planner.build_draft(
                     [event for event in events if now <= event.start_time < settings.profile.planning_horizon_end(now)],
-                    now=now + timedelta(minutes=15), fixed_commitments=commitments)
+                    now=now + timedelta(minutes=15), fixed_commitments=commitments,
+                    placement_cache=None if background else self._initial_preparation_placement)
             operation.blocks = self.learning.enrich_blocks(operation.blocks)
             operation.content_hash = signature
             # Write confirmed-looking blocks only after explicit approval; no
@@ -1794,6 +1992,14 @@ class ClosedBetaApplication:
             return self.updates.apply_deletion(pending)
         if pending[2] == 'calendar-resolution':
             return self.updates.accept_calendar(pending)
+        if pending[2] == 'replace-missing-calendar':
+            if background:
+                return self.reply('Создание нового календаря нужно подтвердить в Telegram.')
+            return self.updates.confirm_calendar_replacement(pending)
+        if pending[2] == 'partial-checkpoint':
+            if background:
+                return self.reply('Сверку прерванной записи нужно подтвердить в Telegram.')
+            return self.updates.confirm_partial_checkpoint(pending)
         if pending[2] == 'plan-update':
             return self.updates.apply(pending, raise_on_error=True) if background else self.updates.apply(pending)
         if pending[2] == 'class-calendar-recovery':

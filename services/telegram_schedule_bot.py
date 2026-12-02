@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -20,6 +21,9 @@ from services.university_schedule_source import (
     fetch_university_schedule,
 )
 from services.update_all_workflow import UpdateAllBlocked, _failure_diagnostic
+
+
+message_transport = ContextVar('message_transport', default=requests)
 
 
 @dataclass
@@ -549,6 +553,20 @@ class TelegramScheduleBot:
             chunks.append(remaining)
         return chunks
 
+    def answer_callback(self, query_id: str):
+        """Dismiss the button spinner, or return Telegram's requested pause in seconds."""
+        response = requests.post(f'{self.base_url}/answerCallbackQuery',
+                                 json={'callback_query_id': query_id}, timeout=(1, 2))
+        if response.status_code == 429:
+            try:
+                retry_after = response.json()['parameters']['retry_after']
+            except (KeyError, TypeError, ValueError):
+                retry_after = None
+            return retry_after if type(retry_after) is int and retry_after > 0 else 1
+        response.raise_for_status()
+        if response.json().get('ok') is not True:
+            raise RuntimeError('Telegram callback receipt was rejected')
+
     def send_message(self, chat_id: Any, text: str, buttons: Optional[list] = None):
         chunks = self._message_chunks(text)
         receipt = None
@@ -558,7 +576,7 @@ class TelegramScheduleBot:
             # action. Long status reports intentionally have no keyboard.
             if buttons and index == len(chunks) - 1:
                 payload['reply_markup'] = {'inline_keyboard': style_inline_keyboard(buttons)}
-            response = requests.post(
+            response = message_transport.get().post(
                 f'{self.base_url}/sendMessage',
                 json=payload,
                 timeout=10,
@@ -579,7 +597,7 @@ class TelegramScheduleBot:
             payload = dict(chat_id=chat_id, message_id=message['message_id'], text=reply['text'],
                            reply_markup={'inline_keyboard': style_inline_keyboard(reply.get('buttons', []))})
             try:
-                response = requests.post(f'{self.base_url}/editMessageText', json=payload, timeout=10)
+                response = message_transport.get().post(f'{self.base_url}/editMessageText', json=payload, timeout=10)
                 result = response.json()
                 if isinstance(result, dict) and result.get('ok') is True:
                     return result.get('result') or message

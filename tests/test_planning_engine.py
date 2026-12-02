@@ -3,13 +3,14 @@ Unit tests for the planning engine.
 """
 
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from planning_engine import (
     PlanningEngine, PlanningItem, PlanningItemType, TimeSlot, Schedule,
     Constraint, TimeWindowConstraint, DependencyConstraint, ResourceConstraint,
     DurationConstraint, SleepConstraint, create_planning_item_from_university_event,
     create_planning_item_from_task, create_planning_item_from_preparation_block,
-    MaxContinuousWorkConstraint,
+    MaxContinuousWorkConstraint, PreparationBreakConstraint, _scan_occupied_slots,
 )
 from models import UniversityEvent, PreparationBlock, Project, Task, EventType, ProjectStatus, TaskStatus, TaskPriority
 from ids import IDGenerator
@@ -72,6 +73,60 @@ def test_deep_work_limit_only_counts_adjacent_work_not_other_days():
     weekend_slot = TimeSlot(datetime(2026, 9, 6, 10), datetime(2026, 9, 6, 11))
 
     assert constraint.evaluate(candidate, weekend_slot, schedule) == 0.0
+
+
+def test_adjacent_scores_preserve_insertion_order_and_stop_at_free_slots():
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()])
+    engine.scoring_functions = [engine._score_group_similar_work, engine._score_minimize_context_switching]
+    same = PlanningItem('same', 'Build and study', '', PlanningItemType.CUSTOM,
+                        metadata={'work_type': 'study'})
+    different = PlanningItem('different', 'Build and study', '', PlanningItemType.CUSTOM,
+                             metadata={'cognitive_domain': 'creation', 'work_type': 'development'})
+    candidate = PlanningItem('candidate', 'Read course notes', '', PlanningItemType.CUSTOM)
+    start = datetime(2026, 9, 1, 10)
+
+    def slot(left, right, owner=None):
+        return TimeSlot(start + timedelta(hours=left), start + timedelta(hours=right),
+                        scheduled_item_id=owner)
+
+    schedule = Schedule(items={same.id: same, different.id: different},
+                        slots=[slot(3, 4), slot(0, 1, same.id), slot(-2, -1, different.id)])
+    first, second = slot(1, 2), slot(-3, -2)
+    with _scan_occupied_slots(schedule):
+        engine.evaluate_item_slot(candidate, first, schedule)
+        engine.evaluate_item_slot(candidate, second, schedule)
+
+    # The first window sees the last inserted occupied slot on the left,
+    # and the free slot on the right hides later entries from the second window.
+    assert first.score_breakdown['_score_group_similar_work'] == 0.0
+    assert first.score_breakdown['_score_minimize_context_switching'] == 0.0
+    assert second.score_breakdown['_score_group_similar_work'] == 0.0
+    assert second.score_breakdown['_score_minimize_context_switching'] == 1.0
+
+    schedule.slots.pop()
+    engine.evaluate_item_slot(candidate, first, schedule)
+    assert first.score_breakdown['_score_group_similar_work'] == 2.0
+    assert first.score_breakdown['_score_minimize_context_switching'] == 1.0
+
+
+def test_adjacent_scores_distinguish_repeated_wall_times_in_one_scan():
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()])
+    engine.scoring_functions = [engine._score_minimize_context_switching]
+    previous = PlanningItem('previous', 'Build project', '', PlanningItemType.CUSTOM)
+    candidate = PlanningItem('candidate', 'Read lecture notes', '', PlanningItemType.CUSTOM)
+    utc_start = datetime(2026, 11, 1, 5, 25, tzinfo=timezone.utc)
+    schedule = Schedule(items={previous.id: previous}, slots=[
+        TimeSlot(utc_start, utc_start + timedelta(minutes=20), scheduled_item_id=previous.id),
+    ])
+    zone = ZoneInfo('America/New_York')
+    start = datetime(2026, 11, 1, 1, 30, tzinfo=zone)
+    end = start + timedelta(minutes=5)
+
+    with _scan_occupied_slots(schedule):
+        assert engine.evaluate_item_slot(candidate, TimeSlot(start, end), schedule) == 1.0
+        assert engine.evaluate_item_slot(
+            candidate, TimeSlot(start.replace(fold=1), end.replace(fold=1)), schedule,
+        ) == 0.0
 
 
 def test_planning_item_creation():
@@ -350,6 +405,82 @@ def test_evaluate_item_slot():
     assert score != float('-inf')  # Should not violate any hard constraints
     assert isinstance(score, float)
     assert score > float('-inf')
+
+
+def test_score_breakdown_formats_only_unnamed_callables():
+    class Score:
+        def __call__(self, item, slot, schedule):
+            return 1.0
+
+        def __str__(self):
+            assert not hasattr(self, '__name__')
+            return 'unnamed score'
+
+    named = Score()
+    named.__name__ = 'named score'
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()], scoring_functions=[named, Score()])
+    item = PlanningItem('item', 'Task', '', PlanningItemType.CUSTOM)
+    start = datetime(2026, 9, 1, 10)
+    slot = TimeSlot(start, start + timedelta(hours=1))
+
+    assert engine.evaluate_item_slot(item, slot, Schedule()) == 2.0
+    assert slot.score_breakdown == {'TimeWindowConstraint': 0.0, 'named score': 1.0, 'unnamed score': 1.0}
+
+
+def test_each_preparation_uses_the_latest_occupied_intervals():
+    start = datetime(2026, 9, 1, 10)
+    items = [
+        PlanningItem(str(i), 'Prep', '', PlanningItemType.PREPARATION_BLOCK,
+                     duration_minutes=30, metadata={'is_preparation': True})
+        for i in range(3)
+    ]
+    engine = PlanningEngine(
+        constraints=[PreparationBreakConstraint(break_minutes=15)],
+        scoring_functions=[lambda item, slot, schedule: 0.0],
+        num_candidates=1, strategy_weights={'greedy': 1.0},
+    )
+    schedule = engine.schedule_items(items, start, start + timedelta(hours=2), 5)
+    first_slots = [min(s.start for s in schedule.slots if s.scheduled_item_id == item.id) for item in items]
+    assert first_slots == [start + timedelta(minutes=m) for m in (0, 45, 90)]
+
+    # Direct scoring of a returned, editable schedule must see later changes.
+    adjacent = TimeSlot(start - timedelta(minutes=30), start)
+    assert engine.evaluate_item_slot(items[0], adjacent, schedule) == float('-inf')
+    schedule.slots.clear()
+    assert engine.evaluate_item_slot(items[0], adjacent, schedule) == 0.0
+
+
+def test_custom_score_can_copy_and_edit_a_candidate_schedule():
+    from copy import deepcopy
+
+    start = datetime(2026, 9, 1, 10)
+    item = PlanningItem('prep', 'Prep', '', PlanningItemType.PREPARATION_BLOCK,
+                        duration_minutes=30, metadata={'is_preparation': True})
+    breaks = PreparationBreakConstraint()
+
+    def what_if(item, slot, schedule):
+        alternate = deepcopy(schedule)
+        alternate.slots.append(TimeSlot(slot.start - timedelta(minutes=30), slot.start, scheduled_item_id=item.id))
+        assert breaks.evaluate(item, slot, alternate) == float('-inf')
+        return 0.0
+
+    engine = PlanningEngine(constraints=[breaks], scoring_functions=[what_if], num_candidates=1)
+    result = engine.schedule_items([item], start, start + timedelta(hours=1), 5)
+    assert [placed.id for placed in result.get_scheduled_items()] == [item.id]
+
+
+def test_direct_gap_scoring_handles_mixed_zones_across_dst():
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    berlin = ZoneInfo('Europe/Berlin')
+    local_end = datetime(2026, 10, 25, 2, 30, tzinfo=berlin, fold=0)
+    utc_end = datetime(2026, 10, 25, 0, 45, tzinfo=timezone.utc)
+    start = datetime(2026, 10, 25, 4, tzinfo=berlin)
+    item = PlanningItem('prep', 'Prep', '', PlanningItemType.CUSTOM)
+    schedule = Schedule(slots=[TimeSlot(end - timedelta(minutes=5), end, scheduled_item_id='busy')
+                               for end in (utc_end, local_end)])
+    assert PlanningEngine()._score_gap_minimization(item, TimeSlot(start, start + timedelta(hours=1)), schedule) == -0.75
 
 
 def test_schedule_simple_items():

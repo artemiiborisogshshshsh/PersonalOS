@@ -1,8 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier, BoundedSemaphore, Event as ThreadEvent, Lock
 from unittest.mock import Mock, patch
 
 import pytest
+import requests
 from icalendar import Calendar, Event
 
 from services.tpu_schedule_source import (
@@ -76,6 +79,24 @@ def test_discovers_current_ical_link_from_stable_tpu_group_page():
     assert session.urls == [VIEW_URL, SOURCE_URL]
 
 
+def test_group_control_discovery_keeps_first_matching_tag_across_parse_chunks():
+    prefix = (
+        b'<!-- <a data-source="/app/modal/source.html?kalendar=comment"> -->'
+        b'<script>"<a data-source=\'/app/modal/source.html?kalendar=script\'>"</script>'
+        b'<a data-source="/app/modal/source.html?class=export"></a>'
+    )
+    control = b'<a data-source="/app/modal/source.html?class=export&amp;kalendar=nUgbIg">iCal</a>'
+    group_page = (prefix.ljust(4090) + control
+                  + b'<a data-source="/app/modal/source.html?kalendar=later"></a>')
+    session = FakeSession({
+        VIEW_URL: response(group_page),
+        SOURCE_URL: response(f'<input value="{ICAL_URL}">'.encode()),
+    })
+
+    assert discover_tpu_ical_url(VIEW_URL, session=session) == ICAL_URL
+    assert session.urls == [VIEW_URL, SOURCE_URL]
+
+
 def test_existing_cached_export_does_not_bypass_requested_two_week_range():
     action = 'https://ro-rasp.tpu.ru/app/modal/update.html?class=export&kalendar=nUgbIg'
     session = FakeSession({
@@ -85,6 +106,7 @@ def test_existing_cached_export_does_not_bypass_requested_two_week_range():
         ('POST', action): response(f'{{"url":"{ICAL_URL}"}}'.encode()),
     })
     assert discover_tpu_ical_url(VIEW_URL, session=session, export_variant_id=2) == ICAL_URL
+    assert session.urls == [VIEW_URL, SOURCE_URL, action]
     assert session.post_data['GroupExportForm[variant_id]'] == '2'
 
 
@@ -181,6 +203,25 @@ def test_repeated_tpu_fetches_with_random_uids_produce_identical_schedule_identi
 
     assert first_uid == second_uid
     assert first.content_hash == second.content_hash
+
+
+def test_single_export_does_not_replace_snapshot_if_uid_normalization_fails(tmp_path):
+    duplicate = Calendar.from_ical(ics_payload())
+    second_event = Calendar.from_ical(ics_payload()).walk('VEVENT')[0]
+    second_event['UID'] = 'regenerated'
+    duplicate.add_component(second_event)
+    session = FakeSession({
+        VIEW_URL: response(b'<a data-source="/app/modal/source.html?class=export&amp;kalendar=nUgbIg">'),
+        SOURCE_URL: response(f'<a href="{ICAL_URL}">download</a>'.encode()),
+        ICAL_URL: response(duplicate.to_ical()),
+    })
+    path = tmp_path / 'schedule.ics'
+    path.write_bytes(b'known snapshot')
+
+    with pytest.raises(UniversityScheduleFetchError, match='indistinguishable'):
+        fetch_tpu_group_schedule(VIEW_URL, path, session=session)
+
+    assert path.read_bytes() == b'known snapshot'
 
 
 def _semantic_tpu_calendar(uid, *, summary='Архитектура ИС (ЛБ)', location='Ауд. 101',
@@ -321,6 +362,149 @@ def calendar_payload(*starts: datetime) -> bytes:
         event.add('dtend', start + timedelta(minutes=90))
         calendar.add_component(event)
     return calendar.to_ical()
+
+
+def test_parallel_exports_use_isolated_sessions_and_keep_week_order(tmp_path, monkeypatch):
+    from services import tpu_schedule_source as source
+
+    now = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+    weeks = {'current': now, 'next': now + timedelta(weeks=1)}
+    both_started = Barrier(2)
+    next_closed = ThreadEvent()
+    clients = {}
+
+    class CalendarSession(requests.Session):
+        def get(self, url, **kwargs):
+            assert url.endswith(self.label)
+            if self.label == 'current':
+                assert next_closed.wait(3)
+            return response(calendar_payload(weeks[self.label]))
+
+        def close(self):
+            super().close()
+            self.closed = True
+            if self.label == 'next':
+                next_closed.set()
+
+    def discover(page, timeout, client, variant, label):
+        clients[label] = client
+        client.label = label
+        both_started.wait(3)
+        return f'https://ro-rasp.tpu.ru/export/ical.html?key={label}'
+
+    monkeypatch.setattr(source, '_TpuSession', CalendarSession)
+    monkeypatch.setattr(source, 'discover_tpu_ical_url', discover)
+    path = tmp_path / 'schedule.ics'
+    result = fetch_tpu_group_schedule(VIEW_URL, path, auto_period=True, now=now)
+    assert result.event_count == 2
+    assert clients['next'] is not clients['current']
+    assert all(client.closed for client in clients.values())
+    assert [e.decoded('dtstart') for e in Calendar.from_ical(path.read_bytes()).walk('VEVENT')] == list(weeks.values())
+
+
+@pytest.mark.parametrize('timeout', [False, True], ids=['failed_week', 'total_timeout'])
+def test_parallel_export_failure_preserves_snapshot_while_sibling_finishes(tmp_path, monkeypatch, timeout):
+    from services import tpu_schedule_source as source
+
+    started, release, finished = ThreadEvent(), ThreadEvent(), ThreadEvent()
+    def fetch_week(page, label, timeout_seconds):
+        if label == 'next' and not timeout:
+            assert started.wait(3)
+            raise UniversityScheduleFetchError('next export unavailable')
+        started.set()
+        try:
+            assert release.wait(3)
+            return Calendar.from_ical(ics_payload())
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(source, '_fetch_export_week', fetch_week)
+    path = tmp_path / 'schedule.ics'
+    path.write_bytes(b'known snapshot')
+    expected = 'total wait limit' if timeout else 'next export unavailable'
+    try:
+        with pytest.raises(UniversityScheduleFetchError, match=expected):
+            fetch_tpu_group_schedule(VIEW_URL, path, timeout_seconds=.05, auto_period=True)
+        assert started.is_set() and not finished.is_set()
+    finally:
+        release.set()
+    assert finished.wait(3)
+    assert path.read_bytes() == b'known snapshot'
+
+
+def test_timed_out_pairs_keep_executor_queue_bounded_and_release_capacity(tmp_path, monkeypatch):
+    from services import tpu_schedule_source as source
+
+    full, release, lock = ThreadEvent(), ThreadEvent(), Lock()
+    pages = []
+
+    def fetch_week(page, label, timeout_seconds):
+        with lock:
+            pages.append(page)
+            if len(pages) == 4:
+                full.set()
+        assert release.wait(3)
+        return Calendar.from_ical(ics_payload())
+
+    monkeypatch.setattr(source, '_fetch_export_week', fetch_week)
+    submit = Mock(wraps=source._week_downloads.submit)
+    monkeypatch.setattr(source._week_downloads, 'submit', submit)
+    with ThreadPoolExecutor(2) as callers:
+        active = [
+            callers.submit(fetch_tpu_group_schedule, VIEW_URL.replace('41736', group),
+                           tmp_path / group, timeout_seconds=.05, auto_period=True)
+            for group in ['41736', '41737']
+        ]
+        try:
+            assert full.wait(3)
+            for job in active:
+                with pytest.raises(UniversityScheduleFetchError, match='total wait limit'):
+                    job.result(timeout=2)
+            for _ in range(6):
+                with pytest.raises(UniversityScheduleFetchError, match='total wait limit'):
+                    fetch_tpu_group_schedule(VIEW_URL, tmp_path / 'retry', timeout_seconds=.002,
+                                             auto_period=True)
+            assert submit.call_count == 4
+            assert not (tmp_path / 'retry').exists()
+        finally:
+            release.set()
+    assert fetch_tpu_group_schedule(VIEW_URL, tmp_path / 'retry', auto_period=True).event_count == 1
+    assert len(pages) == submit.call_count == 6
+
+
+@pytest.mark.parametrize('failed_submit', [1, 2])
+def test_submit_failure_returns_capacity_after_submitted_work_exits(tmp_path, monkeypatch, failed_submit):
+    from services import tpu_schedule_source as source
+
+    started, release = ThreadEvent(), ThreadEvent()
+    original_submit = source._week_downloads.submit
+    def submit(*args):
+        if mock_submit.call_count == failed_submit:
+            if failed_submit == 2:
+                assert started.wait(3)
+            raise RuntimeError('executor unavailable')
+        return original_submit(*args)
+
+    def fetch_week(page, label, timeout_seconds):
+        started.set()
+        assert release.wait(3)
+        return Calendar.from_ical(ics_payload())
+
+    mock_submit = Mock(side_effect=submit)
+    monkeypatch.setattr(source, '_export_pairs', BoundedSemaphore(1))
+    monkeypatch.setattr(source, '_fetch_export_week', fetch_week)
+    monkeypatch.setattr(source._week_downloads, 'submit', mock_submit)
+    path = tmp_path / 'schedule.ics'
+    try:
+        with pytest.raises(UniversityScheduleFetchError, match='week downloads unavailable'):
+            fetch_tpu_group_schedule(VIEW_URL, path, auto_period=True)
+        if failed_submit == 2:
+            with pytest.raises(UniversityScheduleFetchError, match='total wait limit'):
+                fetch_tpu_group_schedule(VIEW_URL, path, timeout_seconds=.005, auto_period=True)
+        assert not path.exists()
+    finally:
+        release.set()
+    assert fetch_tpu_group_schedule(VIEW_URL, path, auto_period=True).event_count == 1
 
 
 @pytest.mark.parametrize('now,weeks', [
@@ -470,6 +654,20 @@ def test_merge_preserves_recurrence_instances_and_ignores_export_timestamps():
     second.add_component(instance)
     merged = _merge_tpu_calendars([first, second])
     assert len(merged.walk('VEVENT')) == 2
+
+
+def test_merge_keeps_calendar_headers_and_original_export_events():
+    first = Calendar.from_ical(ics_payload())
+    first.add('x-wr-calname', 'ТПУ')
+    first.walk('VEVENT')[0].add('dtstamp', datetime(2026, 9, 1, tzinfo=timezone.utc))
+    second = Calendar.from_ical(ics_payload())
+    second.walk('VEVENT')[0].add('dtstamp', datetime(2026, 9, 2, tzinfo=timezone.utc))
+    original = first.to_ical(), second.to_ical()
+
+    merged = _merge_tpu_calendars([first, second])
+    assert merged.to_ical() == original[0]
+    _normalize_tpu_event_uids(merged, tpu_group_identity_namespace(VIEW_URL))
+    assert (first.to_ical(), second.to_ical()) == original
 
 
 def test_academic_week_keeps_configured_year_across_new_year_and_explicit_anchor():

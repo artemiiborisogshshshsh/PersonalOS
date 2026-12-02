@@ -332,9 +332,16 @@ def test_durable_edit_delivers_once_and_binds_actual_message_context(tmp_path, m
     message = {'message_id': 42, 'chat': {'id': '101', 'type': 'private'}}
     response = Mock(status_code=200)
     response.json.return_value = {'ok': True, 'result': message}
-    post = Mock(side_effect=requests.ConnectionError('synthetic') if edit_fails else None, return_value=response)
-    monkeypatch.setattr('services.telegram_schedule_bot.requests.post', post)
-    bot.send_message = Mock(return_value={'message_id': 43})
+    fallback = Mock(status_code=200)
+    fallback.json.return_value = {'ok': True, 'result': {'message_id': 43}}
+    post = Mock(return_value=response, side_effect=[
+        requests.ConnectionError('synthetic'), fallback,
+    ] if edit_fails else None)
+
+    def session_post(session, url, **kwargs):
+        return post(session, url, **kwargs)
+
+    monkeypatch.setattr(requests.Session, 'post', session_post)
     update = envelope(1, data='learn:card')
     update['callback_query']['message']['message_id'] = 42
     polling = DurablePolling(bot, workers=1, max_pending=2)
@@ -345,5 +352,8 @@ def test_durable_edit_delivers_once_and_binds_actual_message_context(tmp_path, m
         polling.close()
     assert handled == ['learn:card']
     assert bot.process_update(update) is None
-    assert bot.send_message.call_count == int(edit_fails)
+    assert [call.args[1].rsplit('/', 1)[-1] for call in post.call_args_list] == (
+        ['editMessageText', 'sendMessage'] if edit_fails else ['editMessageText'])
+    session = post.call_args_list[0].args[0]
+    assert all(call.args[0] is session for call in post.call_args_list)
     learning.bind_message.assert_called_once_with(43 if edit_fails else 42, 'lesson', 'material')

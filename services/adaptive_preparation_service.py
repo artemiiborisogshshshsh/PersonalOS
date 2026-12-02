@@ -22,6 +22,7 @@ from planning_engine import (
 )
 from services.weekly_plan_service import CommitmentType, FixedCommitment
 from services.planning_horizon import planning_calendar_horizon
+from services.preview_timing import record_stage
 from services.update_all_workflow import UpdateAllBlocked, _failure_diagnostic
 
 
@@ -242,8 +243,9 @@ class _PreparationPlacement:
 class PreparationPlacementCache:
     """Keep the most recent default-engine placement for one application."""
 
-    def __init__(self):
-        self._entry = None
+    def __init__(self, *, previous=None):
+        self._entry = previous._entry if previous is not None else None
+        self._candidate = None
 
     @staticmethod
     def key(profile, items, requested_ids, horizon_start, horizon_end, *, explicit_sleep):
@@ -267,8 +269,18 @@ class PreparationPlacementCache:
                 datetime_key(horizon_end), inputs)
 
     def get(self, key):
-        entry = self._entry
-        return entry[1] if entry is not None and entry[0] == key else None
+        candidate, self._candidate = self._candidate, None
+        for entry in (self._entry, candidate):
+            if entry is not None and entry[0] == key:
+                if entry is candidate and entry is not self._entry:
+                    record_stage('speculative_placement_hit', 0)
+                self._entry = entry
+                return entry[1]
+        return None
+
+    def offer(self, candidate):
+        """Consider a tentative placement only through the normal exact key check."""
+        self._candidate = candidate._entry if candidate is not None else None
 
     def remember(self, key, placement):
         self._entry = key, placement

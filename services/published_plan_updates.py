@@ -752,7 +752,7 @@ class PublishedPlanUpdates:
                                        'Запись остановлена; нужен пересчёт свободного времени.')
 
     def build(self, operation, settings, now, events, signature, busy, *, preview_reads=None,
-              archived_etag_changes=None, identity_collection=None):
+              archived_etag_changes=None, identity_collection=None, placement_candidate=None):
         with preview_stage('plan_baseline_check'):
             remotes = self.validate(operation, preview=archived_etag_changes is not None or preview_reads is not None,
                                     preview_reads=preview_reads,
@@ -764,6 +764,7 @@ class PublishedPlanUpdates:
             placement_cache = getattr(self.app, '_replacement_preparation_placement', None)
             if placement_cache is None:
                 placement_cache = self.app._replacement_preparation_placement = PreparationPlacementCache()
+            placement_cache.offer(placement_candidate)
             candidate, selected = self._personal_calendar_draft(
                 operation, settings, now, events, busy, placement_cache=placement_cache)
             selected = [event for event in selected if event.start_time > now]
@@ -1111,7 +1112,8 @@ class PublishedPlanUpdates:
                 {'text': 'Сверить частичную запись', 'callback_data': 'pilot:apply:' + token},
                 {'text': 'Отмена', 'callback_data': 'pilot:cancel'}]])
 
-    def _personal_calendar_draft(self, operation, settings, now, events, busy, *, placement_cache=None):
+    def _personal_calendar_draft(self, operation, settings, now, events, busy, *, placement_cache=None,
+                                 placement_only=False):
         base = operation.published_plan
         horizon = settings.profile.planning_horizon_end(now)
         zone = ZoneInfo(settings.profile.timezone)
@@ -1185,6 +1187,8 @@ class PublishedPlanUpdates:
         candidate = planner.build_draft(effective, now=planning_start, fixed_commitments=fixed,
                                         completed_source_event_ids=suppressed | pinned_sources,
                                         placement_cache=placement_cache)
+        if placement_only:
+            return
         candidate.omitted_preparations = deepcopy(operation.omitted_preparations)
         candidate.blocks.extend(pinned)
         assigned = (row for row in lessons if row['active'] and not row['completed']
@@ -1440,7 +1444,7 @@ class PublishedPlanUpdates:
         return result
 
     def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=(),
-                replacement_empty=None, identity_collection=None):
+                replacement_empty=None, identity_collection=None, placement_candidate=None):
         if operation.pending_plan_update.get('kind') == 'delete':
             return self.app.reply('Удаление ещё не завершено. Открой /review_missing; не очищай журналы.')
         started_moves = []
@@ -1480,7 +1484,8 @@ class PublishedPlanUpdates:
             with preview_stage('build_plan'):
                 payload = deepcopy(operation.pending_plan_update) or self.build(
                     operation, settings, now, events, signature, busy, preview_reads=preview_reads,
-                    archived_etag_changes=archived_etag_changes, identity_collection=identity_collection)
+                    archived_etag_changes=archived_etag_changes, identity_collection=identity_collection,
+                    placement_candidate=placement_candidate)
             if not self._signature_matches(payload['signature'], signature):
                 if operation.pending_plan_update:
                     return self.preview_partial_checkpoint(operation, signature, now)

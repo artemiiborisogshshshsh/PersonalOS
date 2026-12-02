@@ -192,29 +192,41 @@ class InvitedBot(TelegramScheduleBot):
             record_transport(route, 'preview_message', accepted_at)
         except (requests.RequestException, RuntimeError):
             logger.debug('Telegram preview progress unavailable.')
+            return False
+        return True
 
-    def _start_preview_ack(self, progress, chat_id, route, accepted_at):
+    def _start_preview_ack(self, progress, delivery, chat_id, accepted_at, route):
+        session = delivery.enter_context(requests.Session())
+        delivered = False
+
         def send():
-            # The worker's reply connection stays owned by the worker.
-            with requests.Session() as session:
+            nonlocal delivered
+            token = message_transport.set(session)
+            try:
+                delivered = self._send_preview_ack(chat_id, route, accepted_at)
+            finally:
+                message_transport.reset(token)
+
+        def finish(thread=None):
+            if thread is not None:
+                with preview_stage('ack'):
+                    thread.join()
+            if delivered:
+                # The progress thread has finished using this chat's connection.
                 token = message_transport.set(session)
-                try:
-                    self._send_preview_ack(chat_id, route, accepted_at)
-                finally:
-                    message_transport.reset(token)
+                delivery.callback(message_transport.reset, token)
 
         thread = threading.Thread(target=send, name='telegram-preview-progress')
         try:
             thread.start()
         except RuntimeError:
-            self._send_preview_ack(chat_id, route, accepted_at)
-        else:
-            def finish():
-                with preview_stage('ack'):
-                    thread.join()
+            with preview_stage('ack'):
+                send()
             progress.callback(finish)
+        else:
+            progress.callback(finish, thread)
 
-    def _handle_locked(self, update, chat_id, directory, access, *, accepted_at=None, progress=None):
+    def _handle_locked(self, update, chat_id, directory, access, *, accepted_at=None, start_ack=None):
         cursor = directory / 'last_update.json'
         if cursor.exists() and update['update_id'] <= json.loads(cursor.read_text()):
             return None
@@ -284,11 +296,11 @@ class InvitedBot(TelegramScheduleBot):
                                  and not (directory / 'interrupted_update.json').exists())
         if preview_requested and can_preview:
             route = transport_route(update)
-            if progress is None:
+            if start_ack is None:
                 with preview_stage('ack'):
                     self._send_preview_ack(chat_id, route, accepted_at)
             else:
-                self._start_preview_ack(progress, chat_id, route, accepted_at)
+                start_ack(route)
         if callback:
             return app.handle_callback(chat_id, callback.get('data'))
         message = update['message']
@@ -714,7 +726,8 @@ class DurablePolling:
 
     def _execute(self, entry, accepted_at):
         bot, chat = self.bot, entry['chat']
-        with bot.invites.locked(chat) as directory:
+        update = entry['update']
+        with bot.invites.locked(chat) as directory, ExitStack() as delivery:
             notice = directory / 'interrupted_update.json'
             if entry['status'] == 'interrupted':
                 atomic_json(notice, {'update_id': entry['update']['update_id']})
@@ -725,7 +738,7 @@ class DurablePolling:
             if entry['status'] == 'queued' and not same_generation:
                 return
             if entry['status'] == 'queued':
-                route = transport_route(entry['update'])
+                route = transport_route(update)
                 log_load = timing_logger.isEnabledFor(logging.INFO) and (
                     route in bot.PREVIEW_COMMANDS or route in preview_buttons)
                 with self.condition:
@@ -744,14 +757,22 @@ class DurablePolling:
                         record_transport(route, 'handler_start', accepted_at)
                     # Join at most one progress send per active worker before
                     # releasing the chat lock or delivering the final reply.
-                    with measure_preview(entry['update']), ExitStack() as progress:
-                        reply = bot._handle_locked(entry['update'], chat, directory, access,
-                                                   accepted_at=accepted_at, progress=progress)
+                    with measure_preview(update), ExitStack() as progress:
+                        start_ack = partial(bot._start_preview_ack, progress, delivery, chat, accepted_at)
+                        reply = bot._handle_locked(update, chat, directory, access,
+                                                   accepted_at=accepted_at, start_ack=start_ack)
                 except Exception:
                     reply = {'text': bot.FAILURE, 'buttons': []}
-                with self.condition:
-                    entry['status'], entry['reply'] = 'completed', reply
-                    self._save()
+                message = update.get('message') or {}
+                # A plain preview can keep its durable started entry through
+                # delivery: either status would recover with the same notice.
+                plain_preview = (route in bot.PREVIEW_COMMANDS and message['text'].startswith('/')
+                                 and len(message['text'].split()) == 1
+                                 and not {'reply_to_message', 'voice', 'photo', 'document'}.intersection(message))
+                if not plain_preview:
+                    with self.condition:
+                        entry['status'], entry['reply'] = 'completed', reply
+                        self._save()
             else:
                 # Never send an old generation's interactive approval buttons.
                 reply = None

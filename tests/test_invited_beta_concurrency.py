@@ -259,6 +259,38 @@ def test_uncertain_restart_does_not_replay_and_notice_survives_failed_delivery(t
     assert not notice.exists()
 
 
+@pytest.mark.parametrize(('action', 'status'), [
+    ({'text': '/weekly_preview'}, 'started'),
+    ({'data': 'confirm:synthetic'}, 'completed'),
+])
+def test_interruption_during_delivery_recovers_without_replaying(tmp_path, action, status):
+    bot, polling, calls, sent = harness(tmp_path, workers=1)
+    update = envelope(1, **action)
+    original_send = bot.send_message
+
+    def interrupt(chat, text, buttons=None):
+        if text != bot.PREVIEW_ACK:
+            row = json.loads(polling.path.read_text())['entries'][0]
+            assert row['status'] == status
+            assert ('reply' in row) is (status == 'completed')
+            raise SystemExit('delivery result unknown')
+
+    bot.send_message = interrupt
+    assert polling.accept(update)
+    polling.start()
+    with pytest.raises(RuntimeError) as failure:
+        polling.close()
+    assert isinstance(failure.value.__cause__, SystemExit)
+
+    bot.send_message = original_send
+    restarted = DurablePolling(bot, workers=1)
+    assert not restarted.accept(update)
+    restarted.start()
+    restarted.close()
+    assert len(calls) == 1
+    assert sent == [('101', bot.RECOVERY)]
+
+
 def test_started_crash_before_last_update_never_replays_callback(tmp_path):
     bot, polling, calls, sent = harness(tmp_path)
     polling.accept(envelope(1, data='confirm:old'))

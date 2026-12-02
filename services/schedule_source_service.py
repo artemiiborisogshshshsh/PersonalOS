@@ -75,7 +75,7 @@ class ScheduleSourceService:
         return response.content
 
     @staticmethod
-    def _preview(source: ScheduleSource, content: bytes) -> ScheduleSourcePreview:
+    def _validated_events(content: bytes):
         try:
             calendar = Calendar.from_ical(content)
         except (TypeError, ValueError) as error:
@@ -98,6 +98,11 @@ class ScheduleSourceService:
                 raise ValueError('Источник содержит событие с нечитаемым временем') from error
             if end <= start:
                 raise ValueError('Источник содержит событие с неверным интервалом')
+        return events
+
+    @classmethod
+    def _preview(cls, source: ScheduleSource, content: bytes) -> ScheduleSourcePreview:
+        events = cls._validated_events(content)
         return ScheduleSourcePreview(
             source_id=source.id,
             display_name=source.display_name,

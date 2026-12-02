@@ -107,9 +107,10 @@ def test_durable_progress_overlaps_handler_and_precedes_final_reply(tmp_path, ca
 
     assert final_sent.is_set()
     assert sent == [('101', bot.PREVIEW_ACK), ('202', 'HELP'), ('101', 'FINAL PREVIEW')]
-    assert transports['handler'] == transports['final']
+    assert transports['handler'][0] == transports['final'][0]
     assert transports['progress'][0] != transports['final'][0]
-    assert transports['progress'][1] is not transports['final'][1]
+    assert transports['handler'][1] is not transports['progress'][1]
+    assert transports['progress'][1] is transports['final'][1]
     assert all(isinstance(session, requests.Session) for _, session in transports.values())
     load = [record.getMessage() for record in caplog.records
             if record.getMessage().startswith('Telegram preview load')]
@@ -133,13 +134,40 @@ def test_non_preview_command_and_duplicate_application_claim_do_not_ack(tmp_path
     assert sent == []
 
 
+def test_preview_connection_is_only_used_for_the_current_update(tmp_path):
+    sent = []
+
+    class App:
+        def handle_text(self, chat_id, text):
+            return {'text': text}
+
+    bot = InvitedBot('synthetic', tmp_path, lambda chat: None,
+                     application_factory=lambda *args: App())
+    for chat_id in ('101', '202'):
+        bot.invites.set_access(chat_id, True)
+    bot.send_message = lambda chat, text, buttons=None: sent.append((chat, text, message_transport.get()))
+    polling = DurablePolling(bot, workers=1)
+    assert polling.accept(update(1, chat_id='101'))
+    assert polling.accept(update(2, chat_id='202', text='/help'))
+    polling.start()
+    polling.close()
+
+    assert [(chat, text) for chat, text, _ in sent] == [
+        ('101', bot.PREVIEW_ACK), ('101', '/weekly_preview'), ('202', '/help'),
+    ]
+    assert sent[0][2] is sent[1][2]
+    assert sent[1][2] is not sent[2][2]
+
+
 @pytest.mark.parametrize('error', [requests.ConnectionError, RuntimeError])
 def test_failed_progress_delivery_does_not_prevent_final_preview(tmp_path, error):
     handled = []
+    transports = {}
 
     class App:
         def handle_text(self, chat_id, text):
             handled.append(text)
+            transports['handler'] = message_transport.get()
             return {'text': 'FINAL PREVIEW', 'buttons': []}
 
     bot = InvitedBot('synthetic', tmp_path, lambda chat: None,
@@ -150,7 +178,9 @@ def test_failed_progress_delivery_does_not_prevent_final_preview(tmp_path, error
 
     def send_message(chat_id, text, buttons=None):
         if text == bot.PREVIEW_ACK:
+            transports['progress'] = message_transport.get()
             raise error('synthetic Telegram failure')
+        transports['final'] = message_transport.get()
         sent.append(text)
 
     bot.send_message = send_message
@@ -161,4 +191,6 @@ def test_failed_progress_delivery_does_not_prevent_final_preview(tmp_path, error
 
     assert handled == ['/weekly_preview']
     assert sent == ['FINAL PREVIEW']
+    assert transports['progress'] is not transports['final']
+    assert transports['handler'] is transports['final']
     assert not (bot.invites.directory('101') / 'interrupted_update.json').exists()

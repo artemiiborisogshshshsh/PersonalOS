@@ -16,13 +16,13 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import BoundedSemaphore, Event
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from icalendar import Calendar as ICalendar
 
 from models import EventType, PersonalAttendanceRule, PersonalEventState, UniversityEvent, UniversityEventStatus
-from scripts.parse_ics import parse_ics
+from scripts.parse_ics import parse_ics_events
 from services.preview_timing import logger as preview_logger, preview_stage
 from services.adaptive_preparation_service import (
     AdaptivePreparationService, DraftCalendarProjector, PreparationPlacementCache,
@@ -76,6 +76,8 @@ import re
 from tempfile import NamedTemporaryFile
 
 _logger = logging.getLogger(__name__)
+_placement_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='preview-placement')
+_placement_slot = BoundedSemaphore(1)
 _SAFE_DIAGNOSTIC_EXCEPTION_CLASSES = frozenset({
     'AttributeError', 'CalendarNotConnected', 'KeyError', 'OSError', 'RuntimeError', 'TimeoutError',
     'TypeError', 'ValueError', 'UniversityScheduleFetchError',
@@ -184,16 +186,12 @@ class PilotSource(ScheduleSourceService):
 
     def _read(self, source):
         if source.kind == 'local_file':
-            content = Path(source.location).read_bytes()
-        elif source.kind != 'tpu_group_page':
+            return Path(source.location).read_bytes()
+        if source.kind != 'tpu_group_page':
             raise ValueError('Only TPU is supported in this pilot')
-        elif self.fetcher is fetch_tpu_group_schedule:
-            content = tpu_preview_cache.read(source.location, self._fetch)
-        else:
-            content = self._fetch(source.location)
-        if content != self._parsed_export[0]:
-            self._preview(source, content)
-        return content
+        if self.fetcher is fetch_tpu_group_schedule:
+            return tpu_preview_cache.read(source.location, self._fetch)
+        return self._fetch(source.location)
 
     def _fetch(self, location, now=None):
         with TemporaryDirectory(prefix='personalos-tpu-') as directory:
@@ -207,15 +205,22 @@ class PilotSource(ScheduleSourceService):
         cached_content, events = self._parsed_export
         if content == cached_content:
             return [replace(event) for event in events]
-        with TemporaryDirectory(prefix='personalos-parse-') as directory:
-            path = Path(directory) / 'schedule.ics'
-            path.write_bytes(content)
-            events = [UniversityEvent(
-                uid=row['uid'], summary=row['summary'], description=row['description'],
-                location=row['location'], dtstart=row['dtstart'], dtend=row['dtend'],
-                event_type=EventType.from_string(row['event_type'] or ''), is_group_event=True,
-                status=UniversityEventStatus.from_string(row['status']), sequence=row['sequence'],
-            ) for row in parse_ics(path)]
+        components = self._validated_events(content)
+        # A nonstandard nested VTIMEZONE can register a TZID too late for the
+        # first pass. Preserve the legacy second pass when a TZID stayed naive.
+        if any(
+            getattr(value, 'params', {}).get('TZID')
+            and getattr(getattr(value, 'dt', None), 'tzinfo', None) is None
+            for component in components
+            for value in (component['DTSTART'], component['DTEND'])
+        ):
+            components = ICalendar.from_ical(content).walk('VEVENT')
+        events = [UniversityEvent(
+            uid=row['uid'], summary=row['summary'], description=row['description'],
+            location=row['location'], dtstart=row['dtstart'], dtend=row['dtend'],
+            event_type=EventType.from_string(row['event_type'] or ''), is_group_event=True,
+            status=UniversityEventStatus.from_string(row['status']), sequence=row['sequence'],
+        ) for row in parse_ics_events(components)]
         self._parsed_export = (content, events)
         return [replace(event) for event in events]
 
@@ -1261,9 +1266,60 @@ class ClosedBetaApplication:
         settings = self.profile.load()
         return settings, self.now().astimezone(ZoneInfo(settings.profile.timezone))
 
+    def _initial_plan_draft(self, settings, now, events, busy, *, placement_cache):
+        horizon = settings.profile.planning_horizon_end(now)
+        commitments = [*settings.sleep_commitments(now, horizon),
+                       *settings.routine_commitments(now, horizon, events),
+                       *CalendarAvailabilityService(self.adapter).hard_commitments(busy)]
+        estimates = self.learning.store.future_preparation_minutes(events)
+        planner = AdaptivePreparationService(settings.profile, preparation_minutes=estimates)
+        return planner.build_draft([event for event in events if now <= event.start_time < horizon],
+                                   now=now + timedelta(minutes=15), fixed_commitments=commitments,
+                                   placement_cache=placement_cache)
+
+    def _start_preparation_candidate(self, operation, settings, now, busy, tpu_prefetch, candidate):
+        source, read = tpu_prefetch
+        if not read.is_pending() or not _placement_slot.acquire(blocking=False):
+            return
+
+        def place():
+            # The worker may finish after the actual inputs arrive. Only its
+            # request-local cache can change, and the actual planner checks it.
+            try:
+                snapshot = self.snapshot._load()
+                if (not snapshot['personal_events'] or snapshot['identity_namespace']
+                        != tpu_group_identity_namespace(source.location)):
+                    return
+                prefs = AttendancePreferenceStore.load(self.directory / 'attendance_preferences.json')
+                events = self.snapshot.personal_events_with_preferences(
+                    prefs, snapshot['personal_events'], source_events=snapshot['source_events'])
+                events = [replace(event, start_time=event.start_time.astimezone(now.tzinfo),
+                                  end_time=event.end_time.astimezone(now.tzinfo)) for event in events
+                          if event.end_time > now and not event.metadata.get('source_duplicate_of')
+                          and not prefs.subject_is_excluded(event.title)]
+                if not read.is_pending():
+                    return
+                with preview_stage('speculative_placement'):
+                    if operation is None:
+                        self._initial_plan_draft(settings, now, events, busy, placement_cache=candidate)
+                    else:
+                        self.updates._personal_calendar_draft(operation, settings, now, events, busy,
+                            placement_cache=candidate, placement_only=True)
+            except Exception as error:
+                _logger.debug('Tentative preparation placement skipped (%s).',
+                              _safe_diagnostic_exception_class(error))
+            finally:
+                _placement_slot.release()
+
+        try:
+            _placement_worker.submit(copy_context().run, place)
+        except RuntimeError:
+            _placement_slot.release()
+
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
                 check_calendar=True, preview_calendars=None, read_calendars=None,
-                planning_window=None, first_availability_pages=None, tpu_prefetch=None):
+                planning_window=None, first_availability_pages=None, tpu_prefetch=None,
+                candidate_placement=None, candidate_operation=None):
         """Fill the optional preview list from this request's connection check."""
         self._input_signature_context = None
         self.verified_tpu_moves = {}
@@ -1287,6 +1343,9 @@ class ClosedBetaApplication:
                 service = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
                 busy = service.load(now, settings.profile.planning_horizon_end(now),
                                     calendars=calendars, first_pages=first_availability_pages)
+            if candidate_placement is not None:
+                self._start_preparation_candidate(candidate_operation, settings, now, busy, tpu_prefetch,
+                                                  candidate_placement)
             return calendars, busy
 
         if check_calendar and (read_calendars is not None or tpu_prefetch is not None):
@@ -1725,6 +1784,7 @@ class ClosedBetaApplication:
         planning_window = None
         first_availability_pages = None
         tpu_prefetch = None
+        candidate_placement = None
         relaxed = bool(operation and operation.published_plan.get('replacement_needs_publication'))
         try:
             if bound_id:
@@ -1806,10 +1866,17 @@ class ClosedBetaApplication:
                 if self.adapter.is_initialized or read_only_init:
                     planning_window = self._planning_window()
                     tpu_prefetch = self._prefetch_active_tpu_export()
+            if tpu_prefetch is not None and (not operations or (
+                    relaxed and operation.status == 'confirmed' and operation.published_plan.get('rows') == {}
+                    and not operation.pending_plan_update and not class_recovery_path(self).exists())):
+                last_placement = (self._initial_preparation_placement if operation is None else
+                                  getattr(self, '_replacement_preparation_placement', None))
+                candidate_placement = PreparationPlacementCache(previous=last_placement)
             settings, now, events, signature, busy = self._inputs(
                 preview_calendars=preview_calendars, read_calendars=read_calendars,
                 planning_window=planning_window, first_availability_pages=first_availability_pages,
                 tpu_prefetch=tpu_prefetch,
+                candidate_placement=candidate_placement, candidate_operation=operation,
                 allow_source_review=relaxed, allow_replacement_review=relaxed)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():
@@ -1854,7 +1921,8 @@ class ClosedBetaApplication:
             response = self.updates.preview(
                 operation, settings, now, events, signature, busy, visible_calendars=preview_calendars,
                 replacement_empty=getattr(first_availability_pages, 'replacement_empty', None),
-                identity_collection=getattr(first_availability_pages, 'identity_collection', None))
+                identity_collection=getattr(first_availability_pages, 'identity_collection', None),
+                placement_candidate=candidate_placement)
             bound = operation.published_plan.get('calendar_id')
             if (self.pending and self.pending[2] == 'plan-update'
                     and not any(item.get('id') == bound for item in self._last_calendar_list)):
@@ -1869,16 +1937,11 @@ class ClosedBetaApplication:
             return self.reply('Расписание или настройки изменились. Опубликованный план сохранён. '
                               'Замену нужно проверить с оператором; автоматическая запись остановлена.')
         if operation is None:
-            commitments = [*settings.sleep_commitments(now, settings.profile.planning_horizon_end(now)),
-                           *settings.routine_commitments(now, settings.profile.planning_horizon_end(now), events),
-                           *CalendarAvailabilityService(self.adapter).hard_commitments(busy)]
             with preview_stage('build_plan'):
-                estimates = self.learning.store.future_preparation_minutes(events)
-                planner = AdaptivePreparationService(settings.profile, preparation_minutes=estimates) if estimates else AdaptivePreparationService(settings.profile)
-                operation = planner.build_draft(
-                    [event for event in events if now <= event.start_time < settings.profile.planning_horizon_end(now)],
-                    now=now + timedelta(minutes=15), fixed_commitments=commitments,
-                    placement_cache=None if background else self._initial_preparation_placement)
+                placement_cache = None if background else self._initial_preparation_placement
+                if placement_cache is not None:
+                    placement_cache.offer(candidate_placement)
+                operation = self._initial_plan_draft(settings, now, events, busy, placement_cache=placement_cache)
             operation.blocks = self.learning.enrich_blocks(operation.blocks)
             operation.content_hash = signature
             # Write confirmed-looking blocks only after explicit approval; no

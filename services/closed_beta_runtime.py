@@ -517,8 +517,11 @@ class ClosedBetaApplication:
     def _connected(self):
         return self._connection_calendars() is not None
 
+    def _initialize_calendar(self):
+        return self.adapter.is_initialized or asyncio.run(self.adapter.initialize())
+
     def _connection_calendars(self):
-        if not self.adapter.is_initialized and not asyncio.run(self.adapter.initialize()):
+        if not self._initialize_calendar():
             return None
         # The pilot adapter authenticates without creating a calendar.
         calendars = self.adapter.list_visible_calendars()
@@ -1234,15 +1237,19 @@ class ClosedBetaApplication:
             return self.reply('Не удалось проверить настройки. Повтори /start; Calendar не изменялся.')
         return self.reply('Эта кнопка больше не поддерживается. Открой /weekly_preview.')
 
+    def _planning_window(self):
+        settings = self.profile.load()
+        return settings, self.now().astimezone(ZoneInfo(settings.profile.timezone))
+
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
-                check_calendar=True, preview_calendars=None, read_calendars=None):
+                check_calendar=True, preview_calendars=None, read_calendars=None,
+                planning_window=None, first_availability_pages=None):
         """Fill the optional preview list from this request's connection check."""
         self._input_signature_context = None
         self.verified_tpu_moves = {}
         self.started_tpu_moves = {}
-        settings = self.profile.load()
-        zone = ZoneInfo(settings.profile.timezone)
-        now = self.now().astimezone(zone)
+        settings, now = planning_window or self._planning_window()
+        zone = now.tzinfo
         def source_inputs():
             with preview_stage('source_inputs'):
                 return self._reconcile_plan_inputs(settings, zone, now, allow_source_review, allow_replacement_review)
@@ -1250,7 +1257,8 @@ class ClosedBetaApplication:
         def availability(calendars):
             with preview_stage('calendar_availability'):
                 service = CalendarAvailabilityService(self.adapter, excluded_calendar_names=())
-                return service.load(now, settings.profile.planning_horizon_end(now), calendars=calendars)
+                return service.load(now, settings.profile.planning_horizon_end(now),
+                                    calendars=calendars, first_pages=first_availability_pages)
 
         if check_calendar and read_calendars is not None:
             # The per-user owner has already opened this adapter and listed the
@@ -1661,16 +1669,29 @@ class ClosedBetaApplication:
         bound_id = operation.published_plan.get('calendar_id') if operation else None
         preview_calendars = []
         read_calendars = None
+        planning_window = None
+        first_availability_pages = None
         relaxed = bool(operation and operation.published_plan.get('replacement_needs_publication'))
         try:
             if bound_id:
+                journal = operation.pending_plan_update
                 with preview_stage('calendar_availability'), preview_stage('bound_lookup'):
-                    listed = self._connection_calendars()
+                    prefetch = getattr(type(self.adapter), 'prefetch_preview_availability', None)
+                    if not journal and callable(prefetch):
+                        if not self._initialize_calendar():
+                            raise CalendarNotConnected()
+                        planning_window = self._planning_window()
+                        settings, now = planning_window
+                        hints = [bound_id, *(item['id'] for item in self._last_calendar_list or () if item.get('id'))]
+                        listed, first_availability_pages = self.adapter.prefetch_preview_availability(
+                            hints, now, settings.profile.planning_horizon_end(now))
+                        self._last_calendar_list = listed
+                    else:
+                        listed = self._connection_calendars()
                     if listed is None:
                         raise CalendarNotConnected()
                     with preview_stage('calendar_bound_probe'):
                         read_calendars, accessible = calendars_with_binding(self.adapter, listed, bound_id)
-                journal = operation.pending_plan_update
                 can_replace = (callable(getattr(self.adapter, 'create_replacement_calendar', None))
                                and not class_recovery_path(self).exists())
                 ordinary_partial = bool(journal and not journal.get('kind') and journal.get('signature'))
@@ -1702,6 +1723,7 @@ class ClosedBetaApplication:
                         return self.updates.preview_partial_checkpoint(operation, signature, now)
             settings, now, events, signature, busy = self._inputs(
                 preview_calendars=preview_calendars, read_calendars=read_calendars,
+                planning_window=planning_window, first_availability_pages=first_availability_pages,
                 allow_source_review=relaxed, allow_replacement_review=relaxed)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():

@@ -120,9 +120,13 @@ class _PreparationBusyConstraint:
     intervals: tuple[tuple[datetime, datetime], ...]
 
     def evaluate(self, item, slot, schedule) -> float:
-        if item.flexible and any(slot.start < end and slot.end > start
-                                 for start, end in self.intervals):
-            return float('-inf')
+        if item.flexible:
+            # Compare the original endpoints individually. Same-zone and
+            # cross-zone datetime ordering differ at DST gaps and folds.
+            slot_start, slot_end = slot.start, slot.end
+            for start, end in self.intervals:
+                if slot_start < end and slot_end > start:
+                    return float('-inf')
         return 0.0
 
 

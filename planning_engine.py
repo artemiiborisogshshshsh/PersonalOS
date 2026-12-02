@@ -113,11 +113,64 @@ class Schedule:
         return self.unscheduled_items
 
 
+def _infer_cognitive_domain(title: str) -> str:
+    title = title.lower()
+    if any(word in title for word in ('study', 'learn', 'read', 'memorize', 'understand')):
+        return 'learning'
+    if any(word in title for word in ('code', 'program', 'develop', 'build', 'create')):
+        return 'creation'
+    if any(word in title for word in ('meet', 'call', 'discuss', 'talk', 'present')):
+        return 'communication'
+    if any(word in title for word in ('write', 'compose', 'draft', 'document')):
+        return 'writing'
+    if any(word in title for word in ('exercise', 'run', 'walk', 'gym', 'sport')):
+        return 'physical'
+    if any(word in title for word in ('meditate', 'relax', 'rest', 'recover', 'break')):
+        return 'recovery'
+    return 'administrative'
+
+
+def _infer_work_type(item: PlanningItem) -> str:
+    title = item.title.lower()
+    if 'study' in title or 'learn' in title or 'read' in title:
+        return 'study'
+    if 'meet' in title or 'call' in title or 'discuss' in title:
+        return 'meeting'
+    if 'code' in title or 'program' in title or 'dev' in title:
+        return 'development'
+    if 'write' in title or 'compose' in title or 'draft' in title:
+        return 'writing'
+    return item.item_type.name.lower()
+
+
 class _PlacementFacts:
     """Read-only calculations shared by candidate windows with identical occupied slots."""
 
     def __init__(self, schedule: Schedule):
         self.schedule = schedule
+        self._domains_by_title: Dict[str, str] = {}
+        self._adjacent_window: tuple[Optional[datetime], Optional[datetime]] = None, None
+        self._adjacent_slots: tuple[Optional[TimeSlot], Optional[TimeSlot]] = None, None
+
+    def adjacent_slots(self, slot: TimeSlot) -> tuple[Optional[TimeSlot], Optional[TimeSlot]]:
+        """Find neighbors in insertion order, with a free slot ending continuity."""
+        start, end = self._adjacent_window
+        if start is not slot.start or end is not slot.end:
+            previous = next((s for s in reversed(self.schedule.slots) if s.end <= slot.start), None)
+            following = next((s for s in self.schedule.slots if s.start >= slot.end), None)
+            self._adjacent_window = slot.start, slot.end
+            self._adjacent_slots = previous, following
+        return self._adjacent_slots
+
+    def cognitive_domain(self, item: PlanningItem) -> str:
+        domain = item.metadata.get('cognitive_domain', 'general')
+        if domain != 'general':
+            return domain
+        domain = self._domains_by_title.get(item.title)
+        if domain is None:
+            domain = _infer_cognitive_domain(item.title)
+            self._domains_by_title[item.title] = domain
+        return domain
 
     @cached_property
     def preparation_spans(self):
@@ -821,205 +874,35 @@ class PlanningEngine:
 
     def _score_group_similar_work(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Preference for grouping similar work types together."""
-        # Get work type from metadata or title
-        work_type = item.metadata.get('work_type')
-        if not work_type:
-            # Infer from title or type
-            title_lower = item.title.lower()
-            if 'study' in title_lower or 'learn' in title_lower or 'read' in title_lower:
-                work_type = 'study'
-            elif 'meet' in title_lower or 'call' in title_lower or 'discuss' in title_lower:
-                work_type = 'meeting'
-            elif 'code' in title_lower or 'program' in title_lower or 'dev' in title_lower:
-                work_type = 'development'
-            elif 'write' in title_lower or 'compose' in title_lower or 'draft' in title_lower:
-                work_type = 'writing'
-            else:
-                work_type = item.item_type.name.lower()
-
-        # Look for similar work type immediately before or after
-        similarity_score = 0.0
-
-        # Check previous slot
-        prev_slot = None
-        for s in reversed(schedule.slots):
-            if s.end > slot.start:  # Overlaps or goes beyond
-                continue
-            if s.scheduled_item_id is not None:
-                prev_slot = s
-                break
-            # Free time breaks continuity for grouping
-            break
-
-        # Check next slot
-        next_slot = None
-        for s in schedule.slots:
-            if s.start < slot.end:  # Overlaps or starts before
-                continue
-            if s.scheduled_item_id is not None:
-                next_slot = s
-                break
-            # Free time breaks continuity for grouping
-            break
-
-        # Score based on adjacent similar work
+        work_type = item.metadata.get('work_type') or _infer_work_type(item)
         similar_adjacent = 0
         total_adjacent = 0
-
-        if prev_slot:
-            prev_item = schedule.get_item(prev_slot.scheduled_item_id)
-            if prev_item:
-                prev_work_type = prev_item.metadata.get('work_type')
-                if not prev_work_type:
-                    prev_title_lower = prev_item.title.lower()
-                    if 'study' in prev_title_lower or 'learn' in prev_title_lower or 'read' in prev_title_lower:
-                        prev_work_type = 'study'
-                    elif 'meet' in prev_title_lower or 'call' in prev_title_lower or 'discuss' in prev_title_lower:
-                        prev_work_type = 'meeting'
-                    elif 'code' in prev_title_lower or 'program' in prev_title_lower or 'dev' in prev_title_lower:
-                        prev_work_type = 'development'
-                    elif 'write' in prev_title_lower or 'compose' in prev_title_lower or 'draft' in prev_title_lower:
-                        prev_work_type = 'writing'
-                    else:
-                        prev_work_type = prev_item.item_type.name.lower()
-
-                if prev_work_type == work_type:
+        for neighbor in schedule._placement_facts().adjacent_slots(slot):
+            if neighbor is None or neighbor.scheduled_item_id is None:
+                continue
+            adjacent = schedule.get_item(neighbor.scheduled_item_id)
+            if adjacent:
+                adjacent_type = adjacent.metadata.get('work_type') or _infer_work_type(adjacent)
+                if adjacent_type == work_type:
                     similar_adjacent += 1
                 total_adjacent += 1
-
-        if next_slot:
-            next_item = schedule.get_item(next_slot.scheduled_item_id)
-            if next_item:
-                next_work_type = next_item.metadata.get('work_type')
-                if not next_work_type:
-                    next_title_lower = next_item.title.lower()
-                    if 'study' in next_title_lower or 'learn' in next_title_lower or 'read' in next_title_lower:
-                        next_work_type = 'study'
-                    elif 'meet' in next_title_lower or 'call' in next_title_lower or 'discuss' in next_title_lower:
-                        next_work_type = 'meeting'
-                    elif 'code' in next_title_lower or 'program' in next_title_lower or 'dev' in next_title_lower:
-                        next_work_type = 'development'
-                    elif 'write' in next_title_lower or 'compose' in next_title_lower or 'draft' in next_title_lower:
-                        next_work_type = 'writing'
-                    else:
-                        next_work_type = next_item.item_type.name.lower()
-
-                if next_work_type == work_type:
-                    similar_adjacent += 1
-                total_adjacent += 1
-
-        if total_adjacent > 0:
-            # Return proportion of similar adjacent work
-            return (similar_adjacent / total_adjacent) * 2.0  # Scale up to 2.0 max
-
-        return 0.0
+        return (similar_adjacent / total_adjacent) * 2.0 if total_adjacent else 0.0
 
     def _score_minimize_context_switching(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Preference for minimizing context switching."""
-        # Context switching penalty when switching between very different types of work
-        # Less penalty for similar types
-
-        # Determine current item's cognitive domain
-        current_domain = item.metadata.get('cognitive_domain', 'general')
-        if current_domain == 'general':
-            # Infer from metadata or title
-            title_lower = item.title.lower()
-            if any(word in title_lower for word in ['study', 'learn', 'read', 'memorize', 'understand']):
-                current_domain = 'learning'
-            elif any(word in title_lower for word in ['code', 'program', 'develop', 'build', 'create']):
-                current_domain = 'creation'
-            elif any(word in title_lower for word in ['meet', 'call', 'discuss', 'talk', 'present']):
-                current_domain = 'communication'
-            elif any(word in title_lower for word in ['write', 'compose', 'draft', 'document']):
-                current_domain = 'writing'
-            elif any(word in title_lower for word in ['exercise', 'run', 'walk', 'gym', 'sport']):
-                current_domain = 'physical'
-            elif any(word in title_lower for word in ['meditate', 'relax', 'rest', 'recover', 'break']):
-                current_domain = 'recovery'
-            else:
-                current_domain = 'administrative'
-
-        # Check domain of previous and next items
+        facts = schedule._placement_facts()
+        current_domain = facts.cognitive_domain(item)
         domain_changes = 0
         total_transitions = 0
-
-        # Previous transition
-        prev_slot = None
-        for s in reversed(schedule.slots):
-            if s.end > slot.start:
+        for neighbor in facts.adjacent_slots(slot):
+            if neighbor is None or neighbor.scheduled_item_id is None:
                 continue
-            if s.scheduled_item_id is not None:
-                prev_slot = s
-                break
-            break
-
-        # Next transition
-        next_slot = None
-        for s in schedule.slots:
-            if s.start < slot.end:
-                continue
-            if s.scheduled_item_id is not None:
-                next_slot = s
-                break
-            break
-
-        if prev_slot:
-            prev_item = schedule.get_item(prev_slot.scheduled_item_id)
-            if prev_item:
-                prev_domain = prev_item.metadata.get('cognitive_domain', 'general')
-                if prev_domain == 'general':
-                    prev_title_lower = prev_item.title.lower()
-                    if any(word in prev_title_lower for word in ['study', 'learn', 'read', 'memorize', 'understand']):
-                        prev_domain = 'learning'
-                    elif any(word in prev_title_lower for word in ['code', 'program', 'develop', 'build', 'create']):
-                        prev_domain = 'creation'
-                    elif any(word in prev_title_lower for word in ['meet', 'call', 'discuss', 'talk', 'present']):
-                        prev_domain = 'communication'
-                    elif any(word in prev_title_lower for word in ['write', 'compose', 'draft', 'document']):
-                        prev_domain = 'writing'
-                    elif any(word in prev_title_lower for word in ['exercise', 'run', 'walk', 'gym', 'sport']):
-                        prev_domain = 'physical'
-                    elif any(word in prev_title_lower for word in ['meditate', 'relax', 'rest', 'recover', 'break']):
-                        prev_domain = 'recovery'
-                    else:
-                        prev_domain = 'administrative'
-
-                if prev_domain != current_domain:
+            adjacent = schedule.get_item(neighbor.scheduled_item_id)
+            if adjacent:
+                if facts.cognitive_domain(adjacent) != current_domain:
                     domain_changes += 1
                 total_transitions += 1
-
-        if next_slot:
-            next_item = schedule.get_item(next_slot.scheduled_item_id)
-            if next_item:
-                next_domain = next_item.metadata.get('cognitive_domain', 'general')
-                if next_domain == 'general':
-                    next_title_lower = next_item.title.lower()
-                    if any(word in next_title_lower for word in ['study', 'learn', 'read', 'memorize', 'understand']):
-                        next_domain = 'learning'
-                    elif any(word in next_title_lower for word in ['code', 'program', 'develop', 'build', 'create']):
-                        next_domain = 'creation'
-                    elif any(word in next_title_lower for word in ['meet', 'call', 'discuss', 'talk', 'present']):
-                        next_domain = 'communication'
-                    elif any(word in next_title_lower for word in ['write', 'compose', 'draft', 'document']):
-                        next_domain = 'writing'
-                    elif any(word in next_title_lower for word in ['exercise', 'run', 'walk', 'gym', 'sport']):
-                        next_domain = 'physical'
-                    elif any(word in next_title_lower for word in ['meditate', 'relax', 'rest', 'recover', 'break']):
-                        next_domain = 'recovery'
-                    else:
-                        next_domain = 'administrative'
-
-                if next_domain != current_domain:
-                    domain_changes += 1
-                total_transitions += 1
-
-        if total_transitions > 0:
-            # Penalty for context switching (lower score for more changes)
-            # 0 changes = 1.0 score, 2 changes = 0.0 score
-            change_ratio = domain_changes / total_transitions
-            return max(0.0, 1.0 - change_ratio)
-
-        return 1.0  # No transitions, no context switching penalty
+        return 1.0 - domain_changes / total_transitions if total_transitions else 1.0
 
     def _score_deadline_urgency(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Score based on deadline urgency - higher urgency gets higher score."""

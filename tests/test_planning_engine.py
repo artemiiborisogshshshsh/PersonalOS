@@ -3,13 +3,14 @@ Unit tests for the planning engine.
 """
 
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from planning_engine import (
     PlanningEngine, PlanningItem, PlanningItemType, TimeSlot, Schedule,
     Constraint, TimeWindowConstraint, DependencyConstraint, ResourceConstraint,
     DurationConstraint, SleepConstraint, create_planning_item_from_university_event,
     create_planning_item_from_task, create_planning_item_from_preparation_block,
-    MaxContinuousWorkConstraint, PreparationBreakConstraint,
+    MaxContinuousWorkConstraint, PreparationBreakConstraint, _scan_occupied_slots,
 )
 from models import UniversityEvent, PreparationBlock, Project, Task, EventType, ProjectStatus, TaskStatus, TaskPriority
 from ids import IDGenerator
@@ -72,6 +73,60 @@ def test_deep_work_limit_only_counts_adjacent_work_not_other_days():
     weekend_slot = TimeSlot(datetime(2026, 9, 6, 10), datetime(2026, 9, 6, 11))
 
     assert constraint.evaluate(candidate, weekend_slot, schedule) == 0.0
+
+
+def test_adjacent_scores_preserve_insertion_order_and_stop_at_free_slots():
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()])
+    engine.scoring_functions = [engine._score_group_similar_work, engine._score_minimize_context_switching]
+    same = PlanningItem('same', 'Build and study', '', PlanningItemType.CUSTOM,
+                        metadata={'work_type': 'study'})
+    different = PlanningItem('different', 'Build and study', '', PlanningItemType.CUSTOM,
+                             metadata={'cognitive_domain': 'creation', 'work_type': 'development'})
+    candidate = PlanningItem('candidate', 'Read course notes', '', PlanningItemType.CUSTOM)
+    start = datetime(2026, 9, 1, 10)
+
+    def slot(left, right, owner=None):
+        return TimeSlot(start + timedelta(hours=left), start + timedelta(hours=right),
+                        scheduled_item_id=owner)
+
+    schedule = Schedule(items={same.id: same, different.id: different},
+                        slots=[slot(3, 4), slot(0, 1, same.id), slot(-2, -1, different.id)])
+    first, second = slot(1, 2), slot(-3, -2)
+    with _scan_occupied_slots(schedule):
+        engine.evaluate_item_slot(candidate, first, schedule)
+        engine.evaluate_item_slot(candidate, second, schedule)
+
+    # The first window sees the last inserted occupied slot on the left,
+    # and the free slot on the right hides later entries from the second window.
+    assert first.score_breakdown['_score_group_similar_work'] == 0.0
+    assert first.score_breakdown['_score_minimize_context_switching'] == 0.0
+    assert second.score_breakdown['_score_group_similar_work'] == 0.0
+    assert second.score_breakdown['_score_minimize_context_switching'] == 1.0
+
+    schedule.slots.pop()
+    engine.evaluate_item_slot(candidate, first, schedule)
+    assert first.score_breakdown['_score_group_similar_work'] == 2.0
+    assert first.score_breakdown['_score_minimize_context_switching'] == 1.0
+
+
+def test_adjacent_scores_distinguish_repeated_wall_times_in_one_scan():
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()])
+    engine.scoring_functions = [engine._score_minimize_context_switching]
+    previous = PlanningItem('previous', 'Build project', '', PlanningItemType.CUSTOM)
+    candidate = PlanningItem('candidate', 'Read lecture notes', '', PlanningItemType.CUSTOM)
+    utc_start = datetime(2026, 11, 1, 5, 25, tzinfo=timezone.utc)
+    schedule = Schedule(items={previous.id: previous}, slots=[
+        TimeSlot(utc_start, utc_start + timedelta(minutes=20), scheduled_item_id=previous.id),
+    ])
+    zone = ZoneInfo('America/New_York')
+    start = datetime(2026, 11, 1, 1, 30, tzinfo=zone)
+    end = start + timedelta(minutes=5)
+
+    with _scan_occupied_slots(schedule):
+        assert engine.evaluate_item_slot(candidate, TimeSlot(start, end), schedule) == 1.0
+        assert engine.evaluate_item_slot(
+            candidate, TimeSlot(start.replace(fold=1), end.replace(fold=1)), schedule,
+        ) == 0.0
 
 
 def test_planning_item_creation():

@@ -10,13 +10,14 @@ from contextvars import copy_context
 import asyncio
 import logging
 import os
-from dataclasses import asdict, replace
-from datetime import datetime, timedelta, timezone
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
+from types import MappingProxyType
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from icalendar import Calendar as ICalendar
@@ -44,7 +45,9 @@ from services.tpu_preview_cache import (
     is_tpu_display_observation, shared_tpu_observation, tpu_background_wave, tpu_preview_cache,
     use_prefetched_tpu_read,
 )
-from services.tpu_schedule_source import fetch_tpu_group_schedule, tpu_group_identity_namespace
+from services.tpu_schedule_source import (
+    fetch_tpu_group_preview_calendar, fetch_tpu_group_schedule, tpu_group_identity_namespace,
+)
 from services.university_schedule_source import UniversityScheduleFetchError
 from services.university_snapshot_store import UniversitySnapshotStore, ProtectedHistoryConflict
 from services.user_planning_profile_store import UserPlanningProfileStore
@@ -172,6 +175,12 @@ class CalendarNotConnected(RuntimeError):
     """The user must complete or repeat Google Calendar OAuth."""
 
 
+@dataclass(frozen=True, slots=True)
+class _PilotScheduleExport:
+    content: bytes
+    rows: tuple[MappingProxyType, ...]
+
+
 class PilotSource(ScheduleSourceService):
     """Only public TPU pages; ephemeral exports, current academic week."""
     def __init__(self, state_store, fetcher=fetch_tpu_group_schedule):
@@ -194,17 +203,34 @@ class PilotSource(ScheduleSourceService):
         return self._fetch(source.location)
 
     def _fetch(self, location, now=None):
+        if self.fetcher is fetch_tpu_group_schedule:
+            content, calendar = fetch_tpu_group_preview_calendar(location, now=now)
+            components = calendar.walk('VEVENT')
+            for component in components:
+                for field in ('DTSTART', 'DTEND'):
+                    value = component[field]
+                    stamp = getattr(value, 'dt', None)
+                    zone = getattr(stamp, 'tzinfo', None)
+                    # Preserve the legacy reader for irregular time values or
+                    # custom timezone objects that may not be immutable.
+                    if (type(stamp) not in (date, datetime)
+                            or (zone is None and value.params.get('TZID'))
+                            or (zone is not None and type(zone) not in (ZoneInfo, timezone))):
+                        return content
+            return _PilotScheduleExport(content, tuple(map(MappingProxyType, parse_ics_events(components))))
         with TemporaryDirectory(prefix='personalos-tpu-') as directory:
             path = Path(directory) / 'schedule.ics'
             options = {'now': now} if now is not None else {}
             self.fetcher(location, path, auto_period=True, export_variant_id=2, **options)
             return path.read_bytes()
 
-    def events(self, source):
-        content = self._read(source)
-        cached_content, events = self._parsed_export
-        if content == cached_content:
-            return [replace(event) for event in events]
+    @classmethod
+    def _preview(cls, source, content):
+        if isinstance(content, _PilotScheduleExport):
+            content = content.content
+        return super()._preview(source, content)
+
+    def _event_rows(self, content):
         components = self._validated_events(content)
         # A nonstandard nested VTIMEZONE can register a TZID too late for the
         # first pass. Preserve the legacy second pass when a TZID stayed naive.
@@ -215,12 +241,21 @@ class PilotSource(ScheduleSourceService):
             for value in (component['DTSTART'], component['DTEND'])
         ):
             components = ICalendar.from_ical(content).walk('VEVENT')
+        return parse_ics_events(components)
+
+    def events(self, source):
+        export = self._read(source)
+        content = export.content if isinstance(export, _PilotScheduleExport) else export
+        cached_content, events = self._parsed_export
+        if content == cached_content:
+            return [replace(event) for event in events]
+        rows = export.rows if isinstance(export, _PilotScheduleExport) else self._event_rows(content)
         events = [UniversityEvent(
             uid=row['uid'], summary=row['summary'], description=row['description'],
             location=row['location'], dtstart=row['dtstart'], dtend=row['dtend'],
             event_type=EventType.from_string(row['event_type'] or ''), is_group_event=True,
             status=UniversityEventStatus.from_string(row['status']), sequence=row['sequence'],
-        ) for row in parse_ics_events(components)]
+        ) for row in rows]
         self._parsed_export = (content, events)
         return [replace(event) for event in events]
 

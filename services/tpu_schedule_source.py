@@ -12,7 +12,7 @@ from __future__ import annotations
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
@@ -226,6 +226,24 @@ def _parse_html(content: bytes) -> _LinkCollector:
     return parser
 
 
+class _ExportControlParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.control: tuple[str, str | None, str] | None = None
+
+    def handle_starttag(self, _tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.control is not None:
+            return
+        attributes = dict(attrs)
+        source = attributes.get('data-source') or ''
+        if '/app/modal/source.html' not in source:
+            return
+        source = unescape(source)
+        key = parse_qs(urlparse(source).query).get('kalendar', [''])[0]
+        if key:
+            self.control = source, attributes.get('data-action') or None, key
+
+
 def _same_tpu_ical_url(candidate: str, base_url: str) -> str | None:
     # JSON API responses commonly escape forward slashes and ampersands.
     decoded = unescape(candidate).replace(r'\/', '/').replace(r'\u0026', '&')
@@ -271,20 +289,21 @@ def _safe_export_response_message(content: bytes) -> str:
     return message[:500] or 'пустой ответ сервера'
 
 
-def _modal_urls(page: _LinkCollector, view_url: str) -> tuple[str, str | None, str]:
-    for attrs in page.attributes:
-        source = attrs.get('data-source', '')
-        if '/app/modal/source.html' not in source:
-            continue
-        action = attrs.get('data-action') or None
-        key = parse_qs(urlparse(unescape(source)).query).get('kalendar', [''])[0]
-        if not key:
-            continue
-        return (
-            urljoin(view_url, unescape(source)),
-            urljoin(view_url, unescape(action)) if action else None,
-            key,
-        )
+def _modal_urls(content: bytes, view_url: str) -> tuple[str, str | None, str]:
+    parser = _ExportControlParser()
+    html = content.decode('utf-8', errors='replace')
+    # The HTTP response has already been consumed so the following modal GET
+    # can reuse its connection. The timetable below the control needs no parsing.
+    chunk_size = 4096
+    for offset in range(0, len(html), chunk_size):
+        parser.feed(html[offset:offset + chunk_size])
+        if parser.control is not None:
+            source, action, key = parser.control
+            return (
+                urljoin(view_url, source),
+                urljoin(view_url, unescape(action)) if action else None,
+                key,
+            )
     raise UniversityScheduleFetchError(
         'TPU group page does not expose an iCal export control'
     )
@@ -320,8 +339,7 @@ def discover_tpu_ical_url(
             )
             page_response.raise_for_status()
         with _diagnostic_stage('group_parse', export_label):
-            page = _parse_html(page_response.content)
-            source_url, action_url, calendar_key = _modal_urls(page, view_url)
+            source_url, action_url, calendar_key = _modal_urls(page_response.content, view_url)
         with _diagnostic_stage('modal_get', export_label):
             source_response = _get_with_timeout_retry(
                 client, source_url, timeout_seconds=timeout_seconds, headers=headers,
@@ -372,7 +390,8 @@ def discover_tpu_ical_url(
 
 
 def _tpu_event_version(component) -> bytes:
-    comparable = deepcopy(component)
+    # Serialize with only the event's top-level export timestamps removed.
+    comparable = copy(component)
     for field in ('DTSTAMP', 'CREATED', 'LAST-MODIFIED'):
         comparable.pop(field, None)
     return comparable.to_ical()
@@ -392,8 +411,8 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
     timezones = {}
     for calendar in calendars:
         if merged is None:
-            merged = deepcopy(calendar)
-            merged.subcomponents = []
+            # Copy the calendar headers now; copy chosen subcomponents below.
+            merged = deepcopy(calendar, {id(calendar.subcomponents): []})
         semantic_seen_in_calendar = set()
         identities_seen_in_calendar = set()
         for component in calendar.subcomponents:

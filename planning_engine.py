@@ -29,6 +29,9 @@ from models import (
 from ids import IDGenerator
 
 
+_HARD_CONSTRAINT_VIOLATION = float('-inf')
+
+
 class PlanningItemType(Enum):
     """Types of items that can be scheduled."""
     UNIVERSITY_EVENT = "university_event"
@@ -1625,9 +1628,9 @@ class PlanningEngine:
             score = constraint.evaluate(item, slot, schedule)
             constraint_name = constraint.__class__.__name__
             slot.score_breakdown[constraint_name] = score
-            if score == float('-inf'):
+            if score == _HARD_CONSTRAINT_VIOLATION:
                 # Hard constraint violation - return immediately
-                return float('-inf')
+                return _HARD_CONSTRAINT_VIOLATION
             total_score += score
 
         # Evaluate all scoring functions (soft preferences)

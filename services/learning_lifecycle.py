@@ -100,7 +100,7 @@ class LearningLifecycleStore:
             raise ValueError('Learning state must not use symlinks')
 
     @contextmanager
-    def _transaction(self, *, write=True, lessons_only=False):
+    def _transaction(self, *, write=True, lesson_changes=None):
         with self._lock:
             self._safe_path()
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,15 +118,18 @@ class LearningLifecycleStore:
                     state = {'version': self.VERSION, 'user_id': self.user_id,
                              'secret': uuid4().hex, 'lessons': {}, 'blocks': {},
                              'notifications': {}, 'course_durations': {}, 'context': None}
-                if write:
+                if write and lesson_changes is None:
                     before = (deepcopy(state['lessons']), deepcopy(state['course_durations']))
                 yield state
                 if write:
-                    if before != (state['lessons'], state['course_durations']):
+                    # The source merge already tracks every lesson it changes.
+                    changed = (bool(lesson_changes) if lesson_changes is not None
+                               else before != (state['lessons'], state['course_durations']))
+                    if changed:
                         # Domain change and dirty marker commit in one document.
                         # A crash before the dialogue outbox cannot lose sync.
                         state['calendar_revision'] = state.get('calendar_revision', 0) + 1
-                    elif lessons_only and exists:
+                    elif lesson_changes is not None and exists:
                         return
                     temporary = None
                     try:
@@ -163,6 +166,21 @@ class LearningLifecycleStore:
     def lessons(self):
         with self._transaction(write=False) as state:
             return deepcopy(sorted(state['lessons'].values(), key=lambda lesson: lesson['start']))
+
+    def lessons_with_materials(self, source_personal_ids):
+        """Read the lesson details needed to enrich the requested source rows."""
+        with self._transaction(write=False) as state:
+            selected = {}
+            for lesson in state['lessons'].values():
+                source_id = lesson.get('source_personal_id')
+                if source_id not in source_personal_ids:
+                    continue
+                previous = selected.get(source_id)
+                # Preserve the last matching lesson from the chronological view.
+                if previous is None or previous['start'] <= lesson['start']:
+                    selected[source_id] = lesson
+            return deepcopy({source_id: lesson for source_id, lesson in selected.items()
+                             if lesson['materials']})
 
     def get_lesson(self, lesson_id):
         with self._transaction(write=False) as state:
@@ -209,7 +227,8 @@ class LearningLifecycleStore:
                          'auto_preparation': metadata.get('auto_preparation') is not False})
         if len({row['source_uid'] for row in rows}) != len(rows):
             raise ValueError('Duplicate source lesson identity')
-        with self._transaction(lessons_only=True) as state:
+        changed = []
+        with self._transaction(lesson_changes=changed) as state:
             lookup = {uid: lesson for lesson in state['lessons'].values()
                       for uid in lesson.get('source_aliases', [lesson['source_uid']])}
             personal_lookup = {lesson.get('source_personal_id'): lesson for lesson in state['lessons'].values()
@@ -217,7 +236,6 @@ class LearningLifecycleStore:
             for old, new in (aliases or {}).items():
                 if old in lookup and new not in lookup:
                     lookup[new] = lookup[old]
-            changed = []
             seen = set()
             for row in rows:
                 lesson = lookup.get(row['source_uid']) or personal_lookup.get(row['source_personal_id'])

@@ -129,6 +129,66 @@ def test_adjacent_scores_distinguish_repeated_wall_times_in_one_scan():
         ) == 0.0
 
 
+@pytest.mark.parametrize("mutate_in_constraint", [False, True])
+def test_fragmentation_observes_custom_neighbor_mutation(mutate_in_constraint):
+    start = datetime(2026, 9, 1, 10)
+    previous = PlanningItem('previous', 'Read', '', PlanningItemType.CUSTOM)
+    candidate = PlanningItem('candidate', 'Read notes', '', PlanningItemType.CUSTOM)
+    window = TimeSlot(start, start + timedelta(minutes=5))
+    schedule = Schedule(items={previous.id: previous}, slots=[
+        TimeSlot(start - timedelta(hours=2), start - timedelta(hours=1),
+                 scheduled_item_id=previous.id),
+    ])
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()])
+
+    def replace_previous(item, slot, planned):
+        planned.slots[:] = [TimeSlot(start - timedelta(minutes=15), start - timedelta(minutes=5),
+                                     scheduled_item_id=previous.id)]
+        return 0.0
+
+    if mutate_in_constraint:
+        class PopulateThenMove:
+            def evaluate(self, item, slot, planned):
+                engine._score_group_similar_work(item, slot, planned)
+                return replace_previous(item, slot, planned)
+
+        engine.constraints.append(PopulateThenMove())
+    else:
+        after_group = engine.scoring_functions.index(engine._score_group_similar_work) + 1
+        engine.scoring_functions.insert(after_group, replace_previous)
+
+    with _scan_occupied_slots(schedule):
+        engine.evaluate_item_slot(candidate, window, schedule)
+
+    assert window.score_breakdown['_score_fragmentation_penalty'] == -10 / 15
+
+
+def test_continuity_reads_following_slot_after_previous_item_lookup():
+    start = datetime(2026, 9, 1, 10)
+    window = TimeSlot(start, start + timedelta(minutes=5))
+    previous = PlanningItem('previous', 'Read', '', PlanningItemType.CUSTOM)
+    candidate = PlanningItem('candidate', 'Read notes', '', PlanningItemType.CUSTOM)
+    following = PlanningItem('following', 'Write notes', '', PlanningItemType.CUSTOM,
+                             metadata={'continues_from': candidate.id})
+    following_start = window.end
+    following_end = following_start + timedelta(minutes=5)
+
+    class MutatingSchedule(Schedule):
+        def get_item(self, item_id):
+            if item_id == previous.id:
+                self.slots[1] = TimeSlot(following_start, following_end, scheduled_item_id=following.id)
+            return super().get_item(item_id)
+
+    schedule = MutatingSchedule(items={previous.id: previous, following.id: following}, slots=[
+        TimeSlot(start - timedelta(minutes=5), start, scheduled_item_id=previous.id),
+        TimeSlot(following_start, following_end, scheduled_item_id='other'),
+    ])
+    engine = PlanningEngine(constraints=[TimeWindowConstraint()])
+    engine.scoring_functions = [engine._score_continuity]
+
+    assert engine.evaluate_item_slot(candidate, window, schedule) == 1.0
+
+
 def test_planning_item_creation():
     """Test PlanningItem creation and properties."""
     item = PlanningItem(

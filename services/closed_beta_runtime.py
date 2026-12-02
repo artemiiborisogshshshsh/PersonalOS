@@ -63,7 +63,9 @@ from services.telegram_learning_flow import TelegramLearningFlow
 from services.runtime_schedule import RuntimeSchedule
 from services.telegram_access_flow import TelegramAccessFlow
 from services.telegram_main_menu import menu_reply, with_menu_button
-from services.telegram_personal_plans import HOMEWORK_ACTION, TelegramPersonalPlans, PREFIX as PERSONAL_PLAN_PREFIX
+from services.telegram_personal_plans import (
+    HOMEWORK_ACTION, PREPARATION_ACTION, PREFIX as PERSONAL_PLAN_PREFIX, TelegramPersonalPlans,
+)
 from services.telegram_voice_transcription import groq_free_api_key
 from services.telegram_plan_preview import TelegramPlanPreview, unresolved_preparations
 from services.source_update_notices import (
@@ -598,7 +600,7 @@ class ClosedBetaApplication:
             self.personal_plans.clear()
         elif not (message or {}).get('reply_to_message') and (
                 self.personal_plans.awaiting or PERSONAL_PLAN_PREFIX.match(text.strip())
-                or HOMEWORK_ACTION.match(text)):
+                or HOMEWORK_ACTION.match(text) or PREPARATION_ACTION.match(text)):
             denied = self.access.guard()
             if denied:
                 self.personal_plans.clear()
@@ -1730,8 +1732,9 @@ class ClosedBetaApplication:
             if bound_id:
                 journal = operation.pending_plan_update
                 with preview_stage('calendar_availability'), preview_stage('bound_lookup'):
-                    if not self._initialize_calendar():
-                        raise CalendarNotConnected()
+                    with preview_stage('calendar_initialize'):
+                        if not self._initialize_calendar():
+                            raise CalendarNotConnected()
                     prefetch = getattr(type(self.adapter), 'prefetch_preview_availability', None)
                     batch_availability = not journal and callable(prefetch)
                     if batch_availability:

@@ -401,6 +401,43 @@ def test_exact_remainder_can_use_free_window_between_five_minute_marks(store):
     assert [(block.start, block.end) for block in blocks] == [(moment(hour=14, minute=2), moment(hour=14, minute=7))]
 
 
+def test_mixed_homework_uses_off_grid_start_when_the_ordinary_window_is_tight(store):
+    seed(store, [event('ordinary', 'Физика (ПР)', hour=12, end_hour=13),
+                 event('exact', 'Математика (ПР)', hour=13, end_hour=14)])
+    ordinary, exact = store.lessons()
+    store.add_material(ordinary['id'], 'ДЗ', due_at=moment(hour=17, minute=58))
+    store.set_homework_duration(ordinary['id'], 50)
+    store.add_material(exact['id'], 'ДЗ', due_at=moment(hour=19))
+    store.set_homework_duration(exact['id'], 47)
+    settings = UserPlanningSettings(profile=UserPlanningProfile(
+        travel_minutes_each_way=0, recovery_minutes_after_university=0))
+
+    blocks = plan_learning_preparations(store, settings, moment(hour=17, minute=7).replace(second=19), [], [])
+    assert [(block.start, block.end, block.minutes) for block in blocks] == [
+        (moment(hour=17, minute=8), moment(hour=17, minute=58), 50),
+        (moment(hour=18, minute=13), moment(hour=19), 47),
+    ]
+
+
+def test_mixed_homework_keeps_exact_start_after_a_busy_event(store):
+    seed(store, [event('exact', 'Физика (ПР)', hour=10, end_hour=11),
+                 event('ordinary', 'Математика (ПР)', hour=11, end_hour=12)])
+    exact, ordinary = store.lessons()
+    store.add_material(exact['id'], 'ДЗ', due_at=moment(hour=15, minute=30))
+    store.set_homework_duration(exact['id'], 47)
+    store.add_material(ordinary['id'], 'ДЗ', due_at=moment(hour=17))
+    store.set_homework_duration(ordinary['id'], 50)
+    busy = FixedCommitment('meeting', 'Встреча', moment(hour=13), moment(hour=13, minute=17))
+    settings = UserPlanningSettings(profile=UserPlanningProfile(
+        travel_minutes_each_way=0, recovery_minutes_after_university=0))
+
+    first, second = plan_learning_preparations(store, settings, moment(hour=13), [], [busy])
+    assert (first.start, first.end, first.minutes) == (busy.end, moment(hour=14, minute=4), 47)
+    assert second.start.minute % 5 == 0 and second.end <= moment(hour=17)
+    assert second.start - first.end >= timedelta(minutes=settings.profile.preparation_break_minutes)
+    assert second.end - second.start == timedelta(minutes=50)
+
+
 def test_generic_continuation_feedback_stays_separate_from_assigned_homework(store):
     lesson = seed(store, [event(hour=17, end_hour=18)])
     store.add_material(lesson, 'Отдельное ДЗ', due_at=moment(30, 10))

@@ -57,7 +57,7 @@ def measure_preview(update):
             # and its principal stages ahead of individual provider requests.
             summary_stages = ('calendar_availability', 'build_plan', 'calendar_plan_check', 'source_fetch',
                               'calendar_availability_prefetch_http_batch', 'tpu_prefetch_overlap',
-                              'tpu_prefetch_wait')
+                              'tpu_prefetch_wait', 'calendar_initialize')
             cache = ('miss' if 'tpu_fetch_wait' in timings else 'hit' if 'tpu_cache_hit' in timings
                      else 'joined' if 'tpu_cache_wait' in timings else 'none')
             ordered = [name for name in summary_stages if name in timings]
@@ -69,12 +69,14 @@ def measure_preview(update):
             return round(1000 * timings.get(stage, 0))
         if 'source_inputs' in timings:
             logger.info('Preview detail command=%s ack_ms=%d dispatch_ms=%d source_local_ms=%d snapshot_ms=%d '
-                        'lessons_ms=%d google_wait_ms=%d bound_lookup_ms=%d google_prefetch_ms=%d '
+                        'lessons_ms=%d google_wait_ms=%d bound_lookup_ms=%d calendar_initialize_ms=%d '
+                        'google_prefetch_ms=%d '
                         'tpu_prefetch_overlap_ms=%d tpu_prefetch_wait_ms=%d card_ms=%d preview_total_ms=%d',
                         command, ms('ack'), round(1000 * elapsed) - ms('preview_total') - ms('ack'),
                         ms('source_inputs') - ms('source_fetch'), ms('snapshot_reconcile'),
                         ms('lesson_reconcile'), ms('availability_wait'), ms('bound_lookup'),
-                        ms('calendar_availability_prefetch_http_batch'), ms('tpu_prefetch_overlap'),
+                        ms('calendar_initialize'), ms('calendar_availability_prefetch_http_batch'),
+                        ms('tpu_prefetch_overlap'),
                         ms('tpu_prefetch_wait'), ms('plan_render'), ms('preview_total'))
         logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d tpu_cache=%s %s',
                     command, delay, round((monotonic() - started) * 1000),

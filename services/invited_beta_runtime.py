@@ -1,6 +1,6 @@
 """Invite-gated transport reusing the isolated pilot domain application."""
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import fcntl
 from functools import partial
@@ -30,6 +30,7 @@ from services.telegram_natural_text_proposals import normalized_request, TEXT_PR
 
 
 logger = logging.getLogger(__name__)
+timing_logger = logging.getLogger('services.preview_timing')
 
 
 def atomic_json(path, value):
@@ -185,7 +186,35 @@ class InvitedBot(TelegramScheduleBot):
     PREVIEW_ACK = ('Проверяю расписание и Google Calendar. Это может занять несколько минут. '
                    'Запись начнётся только после отдельного подтверждения.')
 
-    def _handle_locked(self, update, chat_id, directory, access, *, accepted_at=None):
+    def _send_preview_ack(self, chat_id, route, accepted_at):
+        try:
+            self.send_message(chat_id, self.PREVIEW_ACK)
+            record_transport(route, 'preview_message', accepted_at)
+        except (requests.RequestException, RuntimeError):
+            logger.debug('Telegram preview progress unavailable.')
+
+    def _start_preview_ack(self, progress, chat_id, route, accepted_at):
+        def send():
+            # The worker's reply connection stays owned by the worker.
+            with requests.Session() as session:
+                token = message_transport.set(session)
+                try:
+                    self._send_preview_ack(chat_id, route, accepted_at)
+                finally:
+                    message_transport.reset(token)
+
+        thread = threading.Thread(target=send, name='telegram-preview-progress')
+        try:
+            thread.start()
+        except RuntimeError:
+            self._send_preview_ack(chat_id, route, accepted_at)
+        else:
+            def finish():
+                with preview_stage('ack'):
+                    thread.join()
+            progress.callback(finish)
+
+    def _handle_locked(self, update, chat_id, directory, access, *, accepted_at=None, progress=None):
         cursor = directory / 'last_update.json'
         if cursor.exists() and update['update_id'] <= json.loads(cursor.read_text()):
             return None
@@ -254,12 +283,12 @@ class InvitedBot(TelegramScheduleBot):
             preview_requested = (transport_route(update) in preview_buttons
                                  and not (directory / 'interrupted_update.json').exists())
         if preview_requested and can_preview:
-            try:
+            route = transport_route(update)
+            if progress is None:
                 with preview_stage('ack'):
-                    self.send_message(chat_id, self.PREVIEW_ACK)
-                record_transport(transport_route(update), 'preview_message', accepted_at)
-            except requests.RequestException:
-                pass
+                    self._send_preview_ack(chat_id, route, accepted_at)
+            else:
+                self._start_preview_ack(progress, chat_id, route, accepted_at)
         if callback:
             return app.handle_callback(chat_id, callback.get('data'))
         message = update['message']
@@ -436,7 +465,7 @@ class InvitedBot(TelegramScheduleBot):
                             route = transport_route(update)
                             sent = (update.get('message') or {}).get('date')
                             if route in self.PREVIEW_COMMANDS and type(sent) is int:
-                                logging.getLogger('services.preview_timing').info(
+                                timing_logger.info(
                                     'Telegram ingress route=%s sent_to_poll_ms=%d batch_wait_ms=%d',
                                     route, round(1000 * (received - sent)), round(1000 * (time.monotonic() - batch_at)))
                         polling.accept(update)
@@ -696,15 +725,28 @@ class DurablePolling:
             if entry['status'] == 'queued' and not same_generation:
                 return
             if entry['status'] == 'queued':
+                route = transport_route(entry['update'])
+                log_load = timing_logger.isEnabledFor(logging.INFO) and (
+                    route in bot.PREVIEW_COMMANDS or route in preview_buttons)
                 with self.condition:
                     entry['status'] = 'started'
                     self._save()
+                    if log_load:
+                        queued_entries = sum(row['status'] == 'queued' for row in self.state['entries'])
+                        other_active_workers = len(self.active) - 1
+                if log_load:
+                    timing_logger.info(
+                        'Telegram preview load route=%s queued_entries=%d other_active_workers=%d',
+                        route, queued_entries, other_active_workers,
+                    )
                 try:
-                    route = transport_route(entry['update'])
                     if route in bot.PREVIEW_COMMANDS:
                         record_transport(route, 'handler_start', accepted_at)
-                    with measure_preview(entry['update']):
-                        reply = bot._handle_locked(entry['update'], chat, directory, access, accepted_at=accepted_at)
+                    # Join at most one progress send per active worker before
+                    # releasing the chat lock or delivering the final reply.
+                    with measure_preview(entry['update']), ExitStack() as progress:
+                        reply = bot._handle_locked(entry['update'], chat, directory, access,
+                                                   accepted_at=accepted_at, progress=progress)
                 except Exception:
                     reply = {'text': bot.FAILURE, 'buttons': []}
                 with self.condition:

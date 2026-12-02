@@ -17,7 +17,6 @@ from datetime import date, datetime, time, timedelta, timezone
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event, Lock
 from typing import Iterable
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -37,8 +36,9 @@ from services.preview_timing import preview_stage
 from services.university_schedule_source import (
     UniversityScheduleFetchError,
     UniversityScheduleFetchResult,
+    _download_university_schedule,
     _get_with_timeout_retry,
-    fetch_university_schedule,
+    _parse_university_schedule,
     save_university_schedule,
 )
 
@@ -327,17 +327,17 @@ def discover_tpu_ical_url(
                 client, source_url, timeout_seconds=timeout_seconds, headers=headers,
             )
             source_response.raise_for_status()
-        with _diagnostic_stage('modal_parse', export_label):
-            candidate = next(_ical_candidates(_parse_html(source_response.content), source_url), None)
-            if candidate and not action_url:
-                return candidate
-            if not action_url:
+        if not action_url:
+            with _diagnostic_stage('modal_parse', export_label):
+                candidate = next(_ical_candidates(_parse_html(source_response.content), source_url), None)
+                if candidate:
+                    return candidate
                 raise UniversityScheduleFetchError(
                     'TPU did not return an iCal link after submitting its export form.'
                 )
         # This is the same save action as the public TPU export dialog.
-        # The session carries any ordinary anti-CSRF cookies set by the
-        # group page.  The generated key stays in memory only.
+        # Keep the modal GET on this session so cookies set by either
+        # discovery response are available to the POST.
         with _diagnostic_stage('form_post', export_label):
             action_response = client.post(
                 action_url,
@@ -371,6 +371,13 @@ def discover_tpu_ical_url(
         ) from error
 
 
+def _tpu_event_version(component) -> bytes:
+    comparable = deepcopy(component)
+    for field in ('DTSTAMP', 'CREATED', 'LAST-MODIFIED'):
+        comparable.pop(field, None)
+    return comparable.to_ical()
+
+
 def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
     """Combine overlapping exports without dropping distinct recurrence instances.
 
@@ -398,12 +405,8 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
                         'TPU export contains duplicate event identities'
                     )
                 identities_seen_in_calendar.add(identity)
-                comparable = deepcopy(component)
-                for field in ('DTSTAMP', 'CREATED', 'LAST-MODIFIED'):
-                    comparable.pop(field, None)
-                encoded = comparable.to_ical()
                 if identity in events:
-                    if events[identity] != encoded:
+                    if _tpu_event_version(events[identity]) != _tpu_event_version(component):
                         raise UniversityScheduleFetchError(
                             'TPU exports contain conflicting versions of the same event'
                         )
@@ -416,11 +419,10 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
                         'TPU export contains indistinguishable schedule events'
                     )
                 semantic_seen_in_calendar.add(semantic_key)
+                events[identity] = component
                 if semantic_key in semantic_events:
-                    events[identity] = encoded
                     continue
                 semantic_events.add(semantic_key)
-                events[identity] = encoded
             else:
                 encoded = component.to_ical()
                 if component.name == 'VTIMEZONE':
@@ -487,25 +489,17 @@ def _normalize_tpu_event_uids(calendar: Calendar, identity_namespace: str) -> No
         component['UID'] = stable_uid
 
 
-def _normalize_tpu_schedule_file(
-    path: Path, source_url: str, identity_namespace: str,
-) -> UniversityScheduleFetchResult:
-    calendar = Calendar.from_ical(path.read_bytes())
-    _normalize_tpu_event_uids(calendar, identity_namespace)
-    return save_university_schedule(calendar.to_ical(), path, source_url)
+def _download_tpu_calendar(ical_url, label, timeout_seconds, client, *, allow_empty=False):
+    with _diagnostic_stage('ics_fetch', label):
+        content = _download_university_schedule(ical_url, timeout_seconds, client)
+        calendar, _ = _parse_university_schedule(content, allow_empty=allow_empty)
+    return calendar
 
 
 def _fetch_export_week(page, label, timeout_seconds, session=None):
-    # The worker owns its staging path even if its caller has already timed out.
-    with TemporaryDirectory(prefix='tpu-week-') as directory:
-        staged = Path(directory) / 'schedule.ics'
-        with (nullcontext(session) if session is not None else _TpuSession()) as client:
-            ical_url = discover_tpu_ical_url(page, timeout_seconds, client, 2, label)
-            with _diagnostic_stage('ics_fetch', label):
-                fetch_university_schedule(ical_url, staged, timeout_seconds,
-                                          session=client, allow_empty=True)
-        with _diagnostic_stage('parse_merge', label):
-            return Calendar.from_ical(staged.read_bytes())
+    with (nullcontext(session) if session is not None else _TpuSession()) as client:
+        ical_url = discover_tpu_ical_url(page, timeout_seconds, client, 2, label)
+        return _download_tpu_calendar(ical_url, label, timeout_seconds, client, allow_empty=True)
 
 
 def _fetch_both_weeks(candidate, timeout_seconds, session):
@@ -603,16 +597,14 @@ def fetch_tpu_group_schedule(
             logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d',
                         result.event_count)
         return result
-    client = session or _TpuSession()
     export_label = 'current' if auto_period else 'selected'
-    ical_url = discover_tpu_ical_url(
-        candidate, timeout_seconds, client, export_variant_id, export_label,
-    )
-    with _diagnostic_stage('ics_fetch', export_label):
-        fetch_university_schedule(ical_url, output_path, timeout_seconds, session=client)
+    with (nullcontext(session) if session is not None else _TpuSession()) as client:
+        ical_url = discover_tpu_ical_url(
+            candidate, timeout_seconds, client, export_variant_id, export_label,
+        )
+        calendar = _download_tpu_calendar(ical_url, export_label, timeout_seconds, client)
     # TPU regenerates UIDs for identical exports. Normalize only this source
     # type; ordinary ICS imports retain their publisher's UIDs.
     with _diagnostic_stage('parse_merge', export_label):
-        return _normalize_tpu_schedule_file(
-            Path(output_path), candidate, tpu_group_identity_namespace(normalized_view_url),
-        )
+        _normalize_tpu_event_uids(calendar, tpu_group_identity_namespace(normalized_view_url))
+        return save_university_schedule(calendar.to_ical(), output_path, candidate)

@@ -18,7 +18,9 @@ from models import EventType, PersonalEventState
 from services.preview_timing import preview_stage
 from services.tpu_preview_cache import shared_tpu_observation
 from services.attendance_preferences import AttendancePreferenceStore
-from services.adaptive_preparation_service import AdaptivePreparationService, CalendarRoute, DraftOperation
+from services.adaptive_preparation_service import (
+    AdaptivePreparationService, CalendarRoute, DraftOperation, PreparationPlacementCache,
+)
 from services.calendar_availability_service import CalendarAvailabilityService, calendars_with_binding
 from services.draft_operation_store import DraftOperationStore
 from services.learning_lifecycle import REMAINDER_PREFIX, default_lesson_deadlines, plan_learning_preparations
@@ -755,7 +757,11 @@ class PublishedPlanUpdates:
         base = operation.published_plan
         calendar = base['calendar_id']
         if base.get('replacement_needs_publication') and not base['rows']:
-            candidate, selected = self._personal_calendar_draft(operation, settings, now, events, busy)
+            placement_cache = getattr(self.app, '_replacement_preparation_placement', None)
+            if placement_cache is None:
+                placement_cache = self.app._replacement_preparation_placement = PreparationPlacementCache()
+            candidate, selected = self._personal_calendar_draft(
+                operation, settings, now, events, busy, placement_cache=placement_cache)
             selected = [event for event in selected if event.start_time > now]
             candidate.blocks = [replace(block, status='confirmed') for block in candidate.blocks if block.start > now]
             if any(block.manual_conflict for block in candidate.blocks):
@@ -1101,7 +1107,7 @@ class PublishedPlanUpdates:
                 {'text': 'Сверить частичную запись', 'callback_data': 'pilot:apply:' + token},
                 {'text': 'Отмена', 'callback_data': 'pilot:cancel'}]])
 
-    def _personal_calendar_draft(self, operation, settings, now, events, busy):
+    def _personal_calendar_draft(self, operation, settings, now, events, busy, *, placement_cache=None):
         base = operation.published_plan
         horizon = settings.profile.planning_horizon_end(now)
         zone = ZoneInfo(settings.profile.timezone)
@@ -1173,7 +1179,8 @@ class PublishedPlanUpdates:
         # The old journal never supplies a provider receipt in this path.
         planning_start = now + timedelta(minutes=15)
         candidate = planner.build_draft(effective, now=planning_start, fixed_commitments=fixed,
-                                        completed_source_event_ids=suppressed | pinned_sources)
+                                        completed_source_event_ids=suppressed | pinned_sources,
+                                        placement_cache=placement_cache)
         candidate.omitted_preparations = deepcopy(operation.omitted_preparations)
         candidate.blocks.extend(pinned)
         assigned = (row for row in lessons if row['active'] and not row['completed']
@@ -1428,7 +1435,8 @@ class PublishedPlanUpdates:
                             if self.app.plan_ui.view['publishable'] else None)
         return result
 
-    def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=()):
+    def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=(),
+                replacement_empty=None):
         if operation.pending_plan_update.get('kind') == 'delete':
             return self.app.reply('Удаление ещё не завершено. Открой /review_missing; не очищай журналы.')
         started_moves = []
@@ -1477,13 +1485,15 @@ class PublishedPlanUpdates:
                 base = operation.published_plan
                 empty_probe = getattr(self.app.adapter, 'calendar_is_empty_for_preview', None)
                 if (base.get('replacement_needs_publication') and not base['rows']
-                        and not operation.pending_plan_update and preview_reads is not None and callable(empty_probe)
-                        and empty_probe(base['calendar_id']) is True):
+                        and not operation.pending_plan_update and preview_reads is not None):
+                    if replacement_empty is None and callable(empty_probe):
+                        replacement_empty = empty_probe(base['calendar_id'])
                     # One fresh empty collection (including deleted events) proves the
                     # absence of every proposed UID. Approval obtains fresh exact reads.
-                    with preview_stage('calendar_empty_confirmed'):
-                        preview_reads[base['calendar_id']].update(
-                            ((uid, None), (None, None)) for uid in payload['rows'])
+                    if replacement_empty is True:
+                        with preview_stage('calendar_empty_confirmed'):
+                            preview_reads[base['calendar_id']].update(
+                                ((uid, None), (None, None)) for uid in payload['rows'])
                 with preview_stage('calendar_attendance_restore_check'):
                     self.prepare_attendance_restores(operation, payload)
                 try:

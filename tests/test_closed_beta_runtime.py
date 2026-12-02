@@ -302,7 +302,10 @@ def test_inaccessible_binding_returns_a_dated_plan_and_preserves_journal(tmp_pat
     assert calendar.writes == before
 
 
-def test_create_missing_calendar_from_dated_preview_checks_empty_collection_once(tmp_path):
+@pytest.mark.parametrize('fused', [False, True])
+def test_create_missing_calendar_from_dated_preview_checks_empty_collection_once(tmp_path, monkeypatch, fused):
+    from adapters.google_calendar_adapter import GoogleCalendarAdapter
+    from tests.test_calendar_availability_service import AvailabilityPages
     from tests.test_published_plan_updates import setup
     app, calendar, _, _ = setup(tmp_path)
     old = next(iter(app.operations.load_all().values())).published_plan['calendar_id']
@@ -325,12 +328,45 @@ def test_create_missing_calendar_from_dated_preview_checks_empty_collection_once
     assert 'Новый календарь готов' in app.handle_callback('101', action(summary, 'Создать новый календарь'))['text']
     calendar.create_replacement_calendar.assert_called_once()
     calendar.calendar_is_empty_for_preview = Mock(return_value=True)
+    if fused:
+        google = GoogleCalendarAdapter()
+
+        def read(identifier, token):
+            if identifier is None:
+                return {'items': [{'accessRole': 'owner', **item} for item in calendar.list_visible_calendars()]}
+            return {'kind': 'calendar#events', 'accessRole': 'owner', 'items': []}
+
+        google.service = AvailabilityPages(read)
+        app._last_calendar_list = calendar.list_visible_calendars()
+        monkeypatch.setattr(type(calendar), 'calendar_is_empty_for_preview',
+                            lambda self, key: google.calendar_is_empty_for_preview(key), raising=False)
+        monkeypatch.setattr(type(calendar), 'prefetch_preview_availability',
+                            lambda self, *args, **kwargs: google.prefetch_preview_availability(*args, **kwargs),
+                            raising=False)
+        monkeypatch.setattr(type(calendar), 'list_availability_events',
+                            lambda self, *args, **kwargs: google.list_availability_events(*args, **kwargs),
+                            raising=False)
     calendar.get_preview_event_pairs = Mock(side_effect=lambda cal, ids, **kwargs: {} if not ids else pytest.fail())
     plan = app.handle_text('101', '/weekly_preview')
     assert action(plan, 'Подтвердить запись') and action(plan, 'План по датам')
-    calendar.calendar_is_empty_for_preview.assert_called_once_with('new-calendar')
+    if fused:
+        calendar.calendar_is_empty_for_preview.assert_not_called()
+        assert google.service.round_trips == [[(None, None), ('new-calendar', None), ('new-calendar', 'full-empty')]]
+    else:
+        calendar.calendar_is_empty_for_preview.assert_called_once_with('new-calendar')
     assert calendar.writes == before
     assert all(cal != 'new-calendar' for cal, _ in calendar.remote)
+
+    conflicting_uid = next(iter(app.pending[3]['rows']))
+    calendar.get_event_pairs = Mock(side_effect=lambda _, identities: {
+        uid: ({'id': 'manual', 'etag': 'fresh', 'iCalUID': uid}, None) if uid == conflicting_uid else (None, None)
+        for uid in identities
+    })
+    approval = app.handle_callback('101', action(plan, 'Подтвердить запись'))
+    assert 'существующим UID' in approval['text']
+    assert calendar.get_event_pairs.call_args.args[0] == 'new-calendar'
+    assert conflicting_uid in calendar.get_event_pairs.call_args.args[1]
+    assert calendar.writes == before
 
 
 def test_class_recovery_uncertain_calendar_create_resumes_without_duplicate(tmp_path):

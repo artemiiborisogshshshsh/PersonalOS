@@ -5,7 +5,7 @@ from models import PersonalEventState, PersonalUniversityEvent
 from services.adaptive_preparation_service import (
     AdaptivePreparationService, CalendarRoute, DraftPlanSyncService,
     DraftCalendarProjector, DraftOperation, DraftPreparationBlock,
-    UserPlanningProfile, _PreparationBusyConstraint, calendar_route_for,
+    PreparationPlacementCache, UserPlanningProfile, _PreparationBusyConstraint, calendar_route_for,
 )
 from services.draft_operation_store import DraftOperationStore
 from services.weekly_plan_service import CommitmentType, FixedCommitment
@@ -102,6 +102,31 @@ def test_draft_uses_weekly_0600_window_and_user_durations():
     assert datetime(2026, 9, 3, 6) <= draft.blocks[0].start
     assert draft.blocks[0].end <= datetime(2026, 9, 10, 6)
     assert draft.blocks[0].start.minute % 5 == 0
+
+
+def test_placement_cache_tracks_an_off_minute_grid_boundary(monkeypatch):
+    planner = AdaptivePreparationService()
+    cache = PreparationPlacementCache()
+    place_items = Mock(wraps=planner._place_items)
+    monkeypatch.setattr(planner, '_place_items', place_items)
+    event = personal_event()
+    event.start_time = datetime(2026, 9, 14, 12)
+    event.end_time = event.start_time + timedelta(hours=1)
+    boundary = datetime(2026, 9, 8, 9, 0, 10)
+    commitment = FixedCommitment('busy', 'Meeting', boundary - timedelta(minutes=45), boundary)
+    tick = timedelta(microseconds=1)
+
+    def build(now, placement_cache=cache):
+        return planner.build_draft([event], now=now, fixed_commitments=[commitment],
+                                   placement_cache=placement_cache)
+
+    before = build(boundary - tick)
+    assert build(boundary).blocks == before.blocks
+    assert place_items.call_count == 1
+    after = build(boundary + tick)
+    assert place_items.call_count == 2
+    uncached = build(boundary + tick, placement_cache=None)
+    assert after.blocks == uncached.blocks and after.no_slot_reasons == uncached.no_slot_reasons
 
 
 def test_accepted_duration_targets_one_eligible_occurrence():
@@ -761,6 +786,30 @@ def test_explicit_sleep_replaces_default_bedtime_without_mutating_supplied_engin
     assert len(operation.blocks) == 0
     assert len(operation.no_slot_reasons) == 1
     assert engine.constraints == original
+
+
+def test_placement_cache_tracks_sleep_mode_outside_the_placement_window():
+    planner = AdaptivePreparationService()
+    cache = PreparationPlacementCache()
+    event = personal_event()
+    now = event.start_time.replace(hour=4, minute=45)
+    sleep_start = now.replace(hour=23, minute=0)
+    later_sleep = FixedCommitment('later-sleep', 'Сон', sleep_start,
+                                  sleep_start + timedelta(hours=7), CommitmentType.SLEEP)
+
+    default_sleep = planner.build_draft([event], now=now, placement_cache=cache)
+    assert not default_sleep.blocks
+
+    fresh = planner.build_draft([event], now=now, fixed_commitments=[later_sleep])
+    placed, = fresh.blocks
+    assert placed.end <= event.start_time.replace(hour=6)
+    cached = planner.build_draft([event], now=now, fixed_commitments=[later_sleep], placement_cache=cache)
+    assert cached.blocks == fresh.blocks
+    assert cached.no_slot_reasons == fresh.no_slot_reasons
+
+    restored = planner.build_draft([event], now=now, placement_cache=cache)
+    assert restored.blocks == default_sleep.blocks
+    assert restored.no_slot_reasons == default_sleep.no_slot_reasons
 
 
 def _fragmented_evening_case(*, end_hour=21, end_minute=30, centered=True):

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from adapters.google_calendar_adapter import CalendarUpdateRejected
 from models import EventType, PersonalEventState
 from services.preview_timing import preview_stage
 from services.tpu_preview_cache import shared_tpu_observation
@@ -33,6 +34,8 @@ _ARCHIVED_DELETION_PREVIEW_NOTICE = (
 )
 _UNKNOWN_PREPARATION_NOTICE = ('Для одной из ранее удалённых подготовок в архиве нет занятия. '
                                'Автоподготовки к прежним занятиям отложены до сверки.')
+_HOMEWORK_EDIT_NEEDS_OPERATOR = ('Google Calendar изменился, и результат записи подготовки нельзя подтвердить. '
+                                 'Журнал сохранён. Обратись к оператору для сверки.')
 
 
 def digest(value):
@@ -275,6 +278,9 @@ class PublishedPlanUpdates:
                 return self.app.reply('Нет проверенной опубликованной версии для разбора Calendar.')
             operation = operations[0]
             if operation.pending_plan_update or operation.projection_pending:
+                if operation.pending_plan_update.get('homework_edit'):
+                    return self.app.reply('Открой /update_schedule для проверки сохранённой записи подготовки. '
+                                          'Если проверка покажет ручное изменение, обратись к оператору.')
                 return self.app.reply('Сначала заверши начатое обновление или удаление плана.')
             base = operation.published_plan
             calendar = base['calendar_id']
@@ -2585,6 +2591,22 @@ class PublishedPlanUpdates:
             operation.projection_pending = True
             self.app.operations.save(operation)
 
+        edit_uid = payload.get('homework_edit', {}).get('block_id')
+        # A rejection can release this journal only before any uncertain or
+        # unrelated mutation. The attempt checkpoint is still saved before sending.
+        single_edit = (operation.projection_pending and edit_uid in base['rows']
+                       and not (payload['attempted'] or payload['applied'] or payload['removed']
+                                or operation.pending_calendar_writes)
+                       and base['rows'].keys() == payload['rows'].keys()
+                       and base['rows'][edit_uid]['kind'] == payload['rows'][edit_uid]['kind'] == 'preparation'
+                       and all(uid == edit_uid or row == base['rows'][uid] for uid, row in payload['rows'].items()))
+
+        def finish_unapplied_homework_edit():
+            operation.pending_plan_update, operation.projection_pending = {}, False
+            self.app.operations.save(operation)
+            raise PlanConflict('Изменение подготовки остановлено. Текущая длительность сохранена. '
+                               'Открой /review_calendar для проверки ручной правки.') from None
+
         def homework_edit_is_current(edit):
             lesson = next((row for row in self.learning_lessons(base, events)
                            if row['id'] == edit['lesson_id']), None)
@@ -2605,9 +2627,9 @@ class PublishedPlanUpdates:
                 return
             fresh_now = self.app.now()
             if not homework_edit_is_current(edit) or datetime.fromisoformat(edit['due_at']) <= fresh_now:
-                raise PlanConflict('ДЗ или его срок изменились. Незавершённый журнал сохранён для проверки.')
+                raise PlanConflict('ДЗ или его срок изменились. Незавершённый журнал сохранён для сверки оператором.')
             if decode(base['rows'][block_id]['data']).dtstart <= fresh_now:
-                raise PlanConflict('Исходное время подготовки уже наступило. Незавершённый журнал сохранён для проверки.')
+                raise PlanConflict('Исходное время подготовки уже наступило. Журнал сохранён для сверки оператором.')
 
         def validate(*, check_availability=False):
             feedback_token = payload.get('feedback_token')
@@ -2688,6 +2710,10 @@ class PublishedPlanUpdates:
                     pass
                 elif old:
                     if not self.matches(remote, old['data']) or not old.get('etag') or remote.get('etag') != old['etag']:
+                        if payload.get('homework_edit'):
+                            if not preview_only and single_edit and uid == edit_uid and not payload['attempted']:
+                                finish_unapplied_homework_edit()
+                            raise PlanConflict(_HOMEWORK_EDIT_NEEDS_OPERATOR)
                         raise PlanConflict('Ручное изменение Calendar сохранено. Открой /review_calendar.')
                 elif remote:
                     raise PlanConflict('Новая подготовка столкнулась с существующим UID.')
@@ -2725,7 +2751,8 @@ class PublishedPlanUpdates:
         if preview_only:
             token = uuid4().hex
             self.app.pending = (token, self.app.now() + timedelta(minutes=10), 'learning-resume', digest(payload))
-            lines = ['Сохранённое обновление материалов (Calendar пока не изменён):']
+            lines = (['Сохранённое изменение подготовки. Эта проверка не выполняет запись в Calendar.']
+                     if edit_uid else ['Сохранённое обновление материалов (Calendar пока не изменён):'])
             for uid, row in payload['rows'].items():
                 old = base['rows'].get(uid)
                 if old is None or row['data'] != old['data']:
@@ -2781,8 +2808,18 @@ class PublishedPlanUpdates:
             else:
                 block = next(item for item in candidate.blocks if item.id == uid)
                 self._require_access(background=True)
-                self.app.projector._write_verified(candidate, block, calendar, data, action, event_id,
-                                                  lambda target: None, expected_etag=etag, allow_insert_retry=False)
+                result = NotImplemented
+                if (single_edit and uid == edit_uid and action == 'update' and etag
+                        and callable(getattr(type(self.app.adapter), 'update_event_once', None))):
+                    try:
+                        result = self.app.adapter.update_event_once(calendar, event_id, data, expected_etag=etag)
+                    except CalendarUpdateRejected:
+                        finish_unapplied_homework_edit()
+                if result is NotImplemented:
+                    self.app.projector._write_verified(candidate, block, calendar, data, action, event_id,
+                                                      lambda target: None, expected_etag=etag, allow_insert_retry=False)
+                elif result != event_id:
+                    raise PlanConflict('Google Calendar не подтвердил ID подготовки. Журнал сохранён для сверки оператором.')
         remotes = validate()
         final = deepcopy(payload['rows'])
         for uid, row in final.items():

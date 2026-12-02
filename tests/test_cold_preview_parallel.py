@@ -9,6 +9,7 @@ from httplib2 import Response
 
 from services import closed_beta_runtime
 from services.adaptive_preparation_service import AdaptivePreparationService
+from services.preview_timing import measure_preview
 from services.published_plan_updates import PublishedPlanUpdates
 from services.tpu_preview_cache import TpuPreviewCache
 from services.university_schedule_source import UniversityScheduleFetchError
@@ -264,6 +265,46 @@ def builtin_source(published_user, monkeypatch):
     source = closed_beta_runtime.PilotSource(app.source.state_store)
     monkeypatch.setattr(app, 'source', source)
     return source
+
+
+@pytest.mark.parametrize('authenticated', [True, False])
+def test_bound_preview_reports_google_initialization_before_tpu(
+        published_user, builtin_source, tmp_path, monkeypatch, caplog, authenticated):
+    bot, app, calendar, _ = published_user
+    calendar.is_initialized = False
+    calendar.config = {'initialize_calendar': False, 'allow_interactive_auth': False}
+    calendar.token_path = tmp_path / 'synthetic-token.json'
+    calendar.token_path.touch()
+    snapshot = app.snapshot.path.read_bytes()
+    export = Mock(return_value=ICS)
+    prefetch = Mock(wraps=app._prefetch_active_tpu_export)
+
+    async def initialize():
+        prefetch.assert_not_called()
+        calendar.is_initialized = authenticated
+        return authenticated
+
+    monkeypatch.setattr(calendar, 'initialize', initialize)
+    monkeypatch.setattr(builtin_source, '_fetch', export)
+    monkeypatch.setattr(app, '_prefetch_active_tpu_export', prefetch)
+
+    update = envelope(103, text='/update_schedule')
+    caplog.set_level('INFO', logger='services.preview_timing')
+    with measure_preview(update):
+        reply = bot.process_update(update)
+
+    assert not reply['buttons'] and app.pending is None
+    if authenticated:
+        assert 'уже опубликован' in reply['text']
+        prefetch.assert_called_once_with()
+        export.assert_called_once()
+    else:
+        assert 'Сначала подключи Google Calendar' in reply['text']
+        prefetch.assert_not_called()
+        export.assert_not_called()
+        assert app.snapshot.path.read_bytes() == snapshot
+    assert 'calendar_initialize_ms=' in caplog.text
+    assert 'calendar_initialize_count=1' in caplog.text
 
 
 def test_cold_tpu_fetch_overlaps_bound_google_lookup_and_five_previews_reuse_export(

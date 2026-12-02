@@ -1732,8 +1732,9 @@ class ClosedBetaApplication:
             if bound_id:
                 journal = operation.pending_plan_update
                 with preview_stage('calendar_availability'), preview_stage('bound_lookup'):
-                    if not self._initialize_calendar():
-                        raise CalendarNotConnected()
+                    with preview_stage('calendar_initialize'):
+                        if not self._initialize_calendar():
+                            raise CalendarNotConnected()
                     prefetch = getattr(type(self.adapter), 'prefetch_preview_availability', None)
                     batch_availability = not journal and callable(prefetch)
                     if batch_availability:

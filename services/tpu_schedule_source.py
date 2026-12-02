@@ -32,7 +32,7 @@ import requests
 from icalendar import Calendar
 from urllib3.exceptions import ReadTimeoutError
 
-from services.preview_timing import preview_stage
+from services.preview_timing import preview_stage, record_stage
 from services.university_schedule_source import (
     UniversityScheduleFetchError,
     UniversityScheduleFetchResult,
@@ -133,6 +133,13 @@ class _TpuSession(requests.Session):
     def __init__(self):
         super().__init__()
         self.trust_env = False
+
+    def send(self, request, **kwargs):
+        # Requests calls send again for redirects. Count each attempt before
+        # transport, including failures and retries by the schedule reader.
+        if request.method in ('GET', 'POST'):
+            record_stage(f'tpu_http_{request.method.lower()}', 0)
+        return super().send(request, **kwargs)
 
 
 class _LinkCollector(HTMLParser):

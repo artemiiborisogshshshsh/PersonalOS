@@ -81,6 +81,9 @@ class _PrefetchedRead:
     deadline: float
     wait_stage: str
 
+    def is_pending(self):
+        return not self.pending.future.done()
+
     @contextmanager
     def during_lookup(self):
         started = monotonic()

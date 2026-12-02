@@ -10,6 +10,7 @@ from icalendar import Calendar, Event
 from services.tpu_schedule_source import fetch_tpu_group_schedule
 from services.university_schedule_source import (
     UniversityScheduleFetchError,
+    _get_with_timeout_retry,
     fetch_university_schedule,
 )
 
@@ -211,3 +212,36 @@ def test_tpu_session_ignores_environment_proxies(monkeypatch):
     with _TpuSession() as session:
         settings = session.merge_environment_settings(VIEW, {}, None, None, None)
         assert settings['proxies'] == {}
+
+
+def test_tpu_session_counts_http_attempts_including_retry_and_redirect(monkeypatch):
+    from services.preview_timing import measure_preview, stages
+    from services.tpu_schedule_source import _TpuSession
+
+    attempts = []
+
+    def transport(request, **kwargs):
+        attempts.append((request.method, request.url))
+        if len(attempts) == 1:
+            raise requests.Timeout('TCP connection attempt timed out')
+        response = requests.Response()
+        response.url = request.url
+        response.request = request
+        response.status_code = 302 if len(attempts) == 2 else 200
+        if response.status_code == 302:
+            response.headers['Location'] = FEED
+        response._content = b''
+        response._content_consumed = True
+        return response
+
+    with _TpuSession() as session:
+        adapter = session.get_adapter(VIEW)
+        assert adapter.max_retries.total == 0
+        monkeypatch.setattr(adapter, 'send', transport)
+        with measure_preview({'message': {'text': '/weekly_preview'}}):
+            response = _get_with_timeout_retry(session, VIEW, timeout_seconds=1, headers={})
+            assert response.url == FEED
+            session.post(ACTION)
+            assert stages.get()[1] == {'tpu_http_get': 3, 'tpu_http_post': 1}
+
+    assert attempts == [('GET', VIEW), ('GET', VIEW), ('GET', FEED), ('POST', ACTION)]

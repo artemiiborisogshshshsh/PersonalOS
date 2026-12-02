@@ -11,6 +11,7 @@ stages = ContextVar('preview_stages', default=None)
 google_read_phase = ContextVar('google_read_phase', default=None)
 preview_commands = {'/weekly_preview', '/update_schedule', '/preparations', '/update_all'}
 preview_buttons = {'main:plan', 'nt:plan', 'manage:preview'}
+_TPU_WEEK_STAGES = ('group_get', 'group_parse', 'modal_get', 'form_post', 'form_parse', 'ics_fetch')
 
 
 def transport_route(update):
@@ -52,6 +53,7 @@ def measure_preview(update):
         stages.reset(token)
         with lock:
             timings = timings.copy()
+            counts = counts.copy()
             google_reads = {phase: values.copy() for phase, values in google_reads.items()}
             # Hosting log viewers truncate long lines. Keep user-facing latency
             # and its principal stages ahead of individual provider requests.
@@ -79,6 +81,21 @@ def measure_preview(update):
         logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d tpu_cache=%s %s',
                     command, delay, round((monotonic() - started) * 1000),
                     cache, metrics)
+        if cache in {'miss', 'joined'}:
+            def sample(stage):
+                return f'{counts.get(stage, 0)}/{ms(stage)}'
+
+            weeks = ' '.join(f'{week}=' + ','.join(
+                f'{stage}:{sample(f"tpu_{week}_{stage}")}' for stage in _TPU_WEEK_STAGES)
+                for week in ('current', 'next'))
+            logger.info('Preview TPU command=%s cache=%s http_get=%d http_post=%d stages=count/ms '
+                        '%s merge=%s validation=%s placement=%s placement_accepted=%d', command, cache,
+                        counts.get('tpu_http_get', 0), counts.get('tpu_http_post', 0), weeks,
+                        sample('tpu_current_next_parse_merge'), sample('tpu_current_next_validation'),
+                        sample('speculative_placement'), counts.get('speculative_placement_hit', 0))
+        elif cache == 'hit':
+            logger.info('Preview TPU command=%s cache=hit http_get=%d http_post=%d', command,
+                        counts.get('tpu_http_get', 0), counts.get('tpu_http_post', 0))
         for phase, values in sorted(google_reads.items()):
             if phase == 'discovery':
                 logger.info('Preview Google discovery mode=%s visible=%d reused=%d',

@@ -223,6 +223,8 @@ def test_preview_tpu_timing_reports_compact_stage_counts_and_preserves_google_me
     with caplog.at_level(logging.INFO, logger='services.preview_timing'):
         with measure_preview(update):
             record_stage('tpu_fetch_wait', .620)
+            record_stage('dispatch_access', .130)
+            record_stage('source_inputs', .760)
             record_stage('tpu_current_group_get', .160)
             record_stage('tpu_next_group_get', .140)
             record_stage('tpu_next_group_get', .110)
@@ -251,4 +253,6 @@ def test_preview_tpu_timing_reports_compact_stage_counts_and_preserves_google_me
     assert hit == 'Preview TPU command=/update_schedule cache=hit http_get=0 http_post=0'
     assert hit_after_request == 'Preview TPU command=/update_schedule cache=hit http_get=1 http_post=0'
     assert 'Personal information' not in miss
+    detail, = [line for line in caplog.messages if line.startswith('Preview detail')]
+    assert 'dispatch_access_ms=130' in detail and len(detail.encode()) <= 512
     assert 'Preview Google discovery mode=fused visible=2 reused=0' in caplog.messages

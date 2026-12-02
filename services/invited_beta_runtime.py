@@ -290,7 +290,8 @@ class InvitedBot(TelegramScheduleBot):
             self.applications[chat_id] = (access['generation'], app)
         app = self.applications[chat_id][1]
         callback = update.get('callback_query')
-        can_preview = not isinstance(app, ClosedBetaApplication) or app.access.allowed()
+        with preview_stage('dispatch_access'):
+            can_preview = not isinstance(app, ClosedBetaApplication) or app.access.allowed()
         if callback:
             preview_requested = (transport_route(update) in preview_buttons
                                  and not (directory / 'interrupted_update.json').exists())

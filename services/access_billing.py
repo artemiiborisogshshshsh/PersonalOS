@@ -219,6 +219,16 @@ class AccessBillingStore:
             return self._status(self._ensure(db, user_id, now), now)
 
     def status(self, user_id: str, now: datetime | None = None) -> dict:
+        now = _now(now)
+        if self.read_only:
+            raise AccessBillingError("Ledger was opened read-only")
+        _identifier(user_id, "user ID")
+        # A known user's entitlement is a read of committed state. Only new
+        # users need to take the ledger's writer lock to provision a row.
+        with self._read_transaction() as db:
+            row = db.execute("SELECT * FROM access_users WHERE user_id = ?", (user_id,)).fetchone()
+            if row is not None:
+                return self._status(row, now)
         return self.ensure_user(user_id, now)
 
     @staticmethod

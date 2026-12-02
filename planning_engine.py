@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
-from operator import attrgetter
+from operator import attrgetter, is_
 from typing import List, Optional, Set, Dict, Any, Protocol, Callable, Tuple
 from enum import Enum
 import heapq
@@ -133,8 +133,8 @@ def _infer_cognitive_domain(title: str) -> str:
     return 'administrative'
 
 
-def _infer_work_type(item: PlanningItem) -> str:
-    title = item.title.lower()
+def _infer_work_type(title: str, item_type: PlanningItemType) -> str:
+    title = title.lower()
     if 'study' in title or 'learn' in title or 'read' in title:
         return 'study'
     if 'meet' in title or 'call' in title or 'discuss' in title:
@@ -143,7 +143,14 @@ def _infer_work_type(item: PlanningItem) -> str:
         return 'development'
     if 'write' in title or 'compose' in title or 'draft' in title:
         return 'writing'
-    return item.item_type.name.lower()
+    return item_type.name.lower()
+
+
+def _is_recovery_activity(item: PlanningItem) -> bool:
+    if item.metadata.get('activity_type') == 'recovery':
+        return True
+    title = item.title.lower()
+    return 'recovery' in title or 'break' in title or 'rest' in title or 'relax' in title
 
 
 class _PlacementFacts:
@@ -152,18 +159,51 @@ class _PlacementFacts:
     def __init__(self, schedule: Schedule):
         self.schedule = schedule
         self._domains_by_title: Dict[str, str] = {}
+        self._work_types: Dict[tuple[str, PlanningItemType], str] = {}
         self._adjacent_window: tuple[Optional[datetime], Optional[datetime]] = None, None
         self._adjacent_slots: tuple[Optional[TimeSlot], Optional[TimeSlot]] = None, None
+        self._preferred: Optional[tuple[datetime, datetime, datetime]] = None
+        self.reuse_scoring_neighbors = False
+
+    def preferred_center(self, start: datetime, end: datetime) -> datetime:
+        preferred = self._preferred
+        if preferred is None or preferred[0] is not start or preferred[1] is not end:
+            preferred = self._preferred = start, end, start + (end - start) / 2
+        return preferred[2]
 
     def adjacent_slots(self, slot: TimeSlot) -> tuple[Optional[TimeSlot], Optional[TimeSlot]]:
         """Find neighbors in insertion order, with a free slot ending continuity."""
         start, end = self._adjacent_window
         if start is not slot.start or end is not slot.end:
-            previous = next((s for s in reversed(self.schedule.slots) if s.end <= slot.start), None)
-            following = next((s for s in self.schedule.slots if s.start >= slot.end), None)
+            previous = None
+            for existing in reversed(self.schedule.slots):
+                if existing.end <= slot.start:
+                    previous = existing
+                    break
+            following = None
+            for existing in self.schedule.slots:
+                if existing.start >= slot.end:
+                    following = existing
+                    break
             self._adjacent_window = slot.start, slot.end
             self._adjacent_slots = previous, following
         return self._adjacent_slots
+
+    def occupied_scoring_neighbors(self, slot):
+        if self.reuse_scoring_neighbors:
+            previous, following = self.adjacent_slots(slot)
+            if ((previous is None or previous.scheduled_item_id is not None)
+                    and (following is None or following.scheduled_item_id is not None)):
+                return previous, following
+        return self.occupied_before(slot), self.occupied_after(slot)
+
+    def occupied_before(self, slot):
+        return next((s for s in reversed(self.schedule.slots)
+                     if s.end <= slot.start and s.scheduled_item_id is not None), None)
+
+    def occupied_after(self, slot):
+        return next((s for s in self.schedule.slots
+                     if s.start >= slot.end and s.scheduled_item_id is not None), None)
 
     def cognitive_domain(self, item: PlanningItem) -> str:
         domain = item.metadata.get('cognitive_domain', 'general')
@@ -175,6 +215,16 @@ class _PlacementFacts:
             self._domains_by_title[item.title] = domain
         return domain
 
+    def work_type(self, item: PlanningItem) -> str:
+        work_type = item.metadata.get('work_type')
+        if work_type:
+            return work_type
+        key = item.title, item.item_type
+        work_type = self._work_types.get(key)
+        if work_type is None:
+            work_type = self._work_types[key] = _infer_work_type(*key)
+        return work_type
+
     @cached_property
     def preparation_spans(self):
         spans = {}
@@ -185,6 +235,16 @@ class _PlacementFacts:
             start, end = spans.get(slot.scheduled_item_id, (slot.start, slot.end))
             spans[slot.scheduled_item_id] = min(start, slot.start), max(end, slot.end)
         return spans.values()
+
+    @cached_property
+    def preparation_endpoints(self):
+        spans = self.preparation_spans
+        if not spans:
+            return None
+        zone = next(iter(spans))[0].tzinfo
+        if any(start.tzinfo is not zone or end.tzinfo is not zone for start, end in spans):
+            return None
+        return zone, sorted(start for start, _ in spans), sorted(end for _, end in spans)
 
     @cached_property
     def flexible_minutes(self):
@@ -255,9 +315,13 @@ class TimeWindowConstraint:
             return float('-inf')  # Hard constraint violation
 
         # Soft constraint: preference for preferred times
-        if item.preferred_start and item.preferred_end:
+        preferred_start, preferred_end = item.preferred_start, item.preferred_end
+        if preferred_start and preferred_end:
             # Calculate how close we are to preferred time
-            pref_center = item.preferred_start + (item.preferred_end - item.preferred_start) / 2
+            facts = _active_placement.get()
+            pref_center = (facts.preferred_center(preferred_start, preferred_end)
+                           if facts is not None and facts.schedule is schedule
+                           else preferred_start + (preferred_end - preferred_start) / 2)
             slot_center = slot.start + (slot.end - slot.start) / 2
             time_diff = abs((slot_center - pref_center).total_seconds() / 60)  # minutes
             # Prefer closer to preferred time (negative score for distance)
@@ -488,8 +552,9 @@ class MaxContinuousWorkConstraint:
 
         # Look backwards for adjacent deep-work fragments.
         facts = schedule._placement_facts()
+        required_break = timedelta(minutes=self.min_break_minutes)
         for s in facts.before(slot.start):
-            if current_time - s.end >= timedelta(minutes=self.min_break_minutes):
+            if current_time - s.end >= required_break:
                 break
 
             prev_item = schedule.get_item(s.scheduled_item_id)
@@ -516,7 +581,7 @@ class MaxContinuousWorkConstraint:
 
         # Look forwards for adjacent deep-work fragments.
         for s in facts.after(slot.end):
-            if s.start - current_time >= timedelta(minutes=self.min_break_minutes):
+            if s.start - current_time >= required_break:
                 break
 
             next_item = schedule.get_item(s.scheduled_item_id)
@@ -561,7 +626,19 @@ class PreparationBreakConstraint:
         if not item.metadata.get('is_preparation', False):
             return 0.0
         required_break = timedelta(minutes=self.break_minutes)
-        for other_start, other_end in schedule._placement_facts().preparation_spans:
+        facts = schedule._placement_facts()
+        if _active_placement.get() is facts:
+            endpoints = facts.preparation_endpoints
+            if endpoints is not None:
+                zone, starts, ends = endpoints
+                if slot.start.tzinfo is zone and slot.end.tzinfo is zone:
+                    following = bisect_left(starts, slot.end)
+                    preceding = bisect_right(ends, slot.start)
+                    if ((following < len(starts) and starts[following] - slot.end < required_break)
+                            or (preceding and slot.start - ends[preceding - 1] < required_break)):
+                        return _HARD_CONSTRAINT_VIOLATION
+                    return 0.0
+        for other_start, other_end in facts.preparation_spans:
             if slot.end <= other_start and other_start - slot.end < required_break:
                 return float('-inf')
             if other_end <= slot.start and slot.start - other_end < required_break:
@@ -737,6 +814,7 @@ class PlanningEngine:
                 self._score_gap_minimization,
                 self._score_compactness
             ]
+            self._default_scorers = tuple(self.scoring_functions)
 
         # Initialize metrics if not already set
         if not hasattr(self, 'metrics') or not self.metrics:
@@ -751,10 +829,22 @@ class PlanningEngine:
         facts = schedule._placement_facts()
         if _active_placement.get() is facts:
             # The greedy search uses a grid in one time zone.
-            previous = next((s for s in facts.before(slot.start) if s.scheduled_item_id is not None), None)
-            following = next((s for s in facts.after(slot.end) if s.scheduled_item_id is not None), None)
-            before_gap = (slot.start - previous.end).total_seconds() / 60 if previous else 0
-            after_gap = (following.start - slot.end).total_seconds() / 60 if following else 0
+            before_gap = after_gap = 0
+            by_end, by_start = facts.by_end, facts.by_start
+            preceding = bisect_right(by_end, slot.start, key=attrgetter('end'))
+            while preceding:
+                preceding -= 1
+                previous = by_end[preceding]
+                if previous.scheduled_item_id is not None:
+                    before_gap = (slot.start - previous.end).total_seconds() / 60
+                    break
+            following = bisect_left(by_start, slot.end, key=attrgetter('start'))
+            while following < len(by_start):
+                next_slot = by_start[following]
+                if next_slot.scheduled_item_id is not None:
+                    after_gap = (next_slot.start - slot.end).total_seconds() / 60
+                    break
+                following += 1
         else:
             # Edited schedules may mix zones across DST. Compare elapsed gaps directly.
             before_gap = min(((slot.start - s.end).total_seconds() / 60 for s in schedule.slots
@@ -805,16 +895,7 @@ class PlanningEngine:
 
     def _score_recovery_after_university(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Preference for recovery activities after university events."""
-        # Check if this is a recovery activity
-        is_recovery = (
-            item.metadata.get('activity_type') == 'recovery' or
-            'recovery' in item.title.lower() or
-            'break' in item.title.lower() or
-            'rest' in item.title.lower() or
-            'relax' in item.title.lower()
-        )
-
-        if not is_recovery:
+        if not _is_recovery_activity(item):
             return 0.0
 
         # Look for university events recently scheduled before this slot
@@ -843,16 +924,10 @@ class PlanningEngine:
 
     def _score_preferred_reading_time(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Preference for preferred time for reading activities."""
-        # Check if this is a reading activity
-        is_reading = (
-            item.metadata.get('activity_type') == 'reading' or
-            'read' in item.title.lower() or
-            'reading' in item.title.lower() or
-            'book' in item.title.lower()
-        )
-
-        if not is_reading:
-            return 0.0
+        if item.metadata.get('activity_type') != 'reading':
+            title = item.title.lower()
+            if 'read' not in title and 'book' not in title:
+                return 0.0
 
         # Check if user has a preferred reading time in metadata
         preferred_hour = item.metadata.get('preferred_reading_hour')
@@ -877,15 +952,16 @@ class PlanningEngine:
 
     def _score_group_similar_work(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Preference for grouping similar work types together."""
-        work_type = item.metadata.get('work_type') or _infer_work_type(item)
+        facts = schedule._placement_facts()
+        work_type = facts.work_type(item)
         similar_adjacent = 0
         total_adjacent = 0
-        for neighbor in schedule._placement_facts().adjacent_slots(slot):
+        for neighbor in facts.adjacent_slots(slot):
             if neighbor is None or neighbor.scheduled_item_id is None:
                 continue
             adjacent = schedule.get_item(neighbor.scheduled_item_id)
             if adjacent:
-                adjacent_type = adjacent.metadata.get('work_type') or _infer_work_type(adjacent)
+                adjacent_type = facts.work_type(adjacent)
                 if adjacent_type == work_type:
                     similar_adjacent += 1
                 total_adjacent += 1
@@ -1042,13 +1118,12 @@ class PlanningEngine:
         continues_next = False
 
         # Check previous item
-        prev_slot = None
-        for s in reversed(schedule.slots):
-            if s.end > slot.start:
-                continue
-            if s.scheduled_item_id is not None:
-                prev_slot = s
-                break
+        facts = schedule._placement_facts()
+        share_neighbors = facts.reuse_scoring_neighbors
+        if share_neighbors:
+            prev_slot, next_slot = facts.occupied_scoring_neighbors(slot)
+        else:
+            prev_slot = facts.occupied_before(slot)
 
         if prev_slot:
             prev_item = schedule.get_item(prev_slot.scheduled_item_id)
@@ -1068,15 +1143,8 @@ class PlanningEngine:
                       getattr(prev_item, 'sequence_number', 0) + 1 == getattr(item, 'sequence_number', 1)):
                     continues_prev = True
 
-        # Check next item
-        next_slot = None
-        for s in schedule.slots:
-            if s.start < slot.end:
-                continue
-            if s.scheduled_item_id is not None:
-                next_slot = s
-                break
-
+        if not share_neighbors:
+            next_slot = facts.occupied_after(slot)
         if next_slot:
             next_item = schedule.get_item(next_slot.scheduled_item_id)
             if next_item:
@@ -1106,16 +1174,7 @@ class PlanningEngine:
 
     def _score_recovery_opportunity(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Score based on providing good recovery opportunities before/after intensive work."""
-        # Check if this item is a recovery activity
-        is_recovery = (
-            item.metadata.get('activity_type') == 'recovery' or
-            'recovery' in item.title.lower() or
-            'break' in item.title.lower() or
-            'rest' in item.title.lower() or
-            'relax' in item.title.lower()
-        )
-
-        if not is_recovery:
+        if not _is_recovery_activity(item):
             return 0.0
 
         # Look for intensive work before and after
@@ -1170,16 +1229,10 @@ class PlanningEngine:
 
     def _score_buffer_time(self, item: PlanningItem, slot: TimeSlot, schedule: Schedule) -> float:
         """Score based on providing appropriate buffer time between activities."""
-        # Check if this item is designated as buffer time
-        is_buffer = (
-            item.metadata.get('activity_type') == 'buffer' or
-            'buffer' in item.title.lower() or
-            'transition' in item.title.lower() or
-            'setup' in item.title.lower()
-        )
-
-        if not is_buffer:
-            return 0.0
+        if item.metadata.get('activity_type') != 'buffer':
+            title = item.title.lower()
+            if 'buffer' not in title and 'transition' not in title and 'setup' not in title:
+                return 0.0
 
         # Look at what's before and after to determine buffer appropriateness
         prev_item = None
@@ -1229,40 +1282,16 @@ class PlanningEngine:
         # This is a penalty function - returns negative or zero score
         # Check if placing this item here would create small unusable gaps
 
-        # Look at gaps before and after this slot
-        gap_before = float('inf')
-        gap_after = float('inf')
-
-        # Gap before
-        prev_end = None
-        for s in reversed(schedule.slots):
-            if s.end > slot.start:
-                continue
-            if s.scheduled_item_id is not None:
-                prev_end = s.end
-                break
-
-        if prev_end is not None:
-            gap_before = (slot.start - prev_end).total_seconds() / 60  # minutes
-
-        # Gap after
-        next_start = None
-        for s in schedule.slots:
-            if s.start < slot.end:
-                continue
-            if s.scheduled_item_id is not None:
-                next_start = s.start
-                break
-
-        if next_start is not None:
-            gap_after = (next_start - slot.end).total_seconds() / 60  # minutes
+        previous, following = schedule._placement_facts().occupied_scoring_neighbors(slot)
+        gap_before = (slot.start - previous.end).total_seconds() / 60 if previous else 0
+        gap_after = (following.start - slot.end).total_seconds() / 60 if following else 0
 
         # Penalize small gaps that are too small to be useful (< 15 minutes)
         # but don't penalize if they're exactly zero (perfect fit) or large enough to be useful
         penalty = 0.0
-        if gap_before != float('inf') and 0 < gap_before < 15:
+        if 0 < gap_before < 15:
             penalty += (15 - gap_before) / 15.0  # Linear penalty up to -1.0
-        if gap_after != float('inf') and 0 < gap_after < 15:
+        if 0 < gap_after < 15:
             penalty += (15 - gap_after) / 15.0  # Linear penalty up to -1.0
 
         return -penalty  # Return negative score (penalty)
@@ -1633,15 +1662,33 @@ class PlanningEngine:
                 return _HARD_CONSTRAINT_VIOLATION
             total_score += score
 
-        # Evaluate all scoring functions (soft preferences)
-        for scoring_func in self.scoring_functions:
-            score = scoring_func(item, slot, schedule)
-            try:
-                func_name = scoring_func.__name__
-            except AttributeError:
-                func_name = str(scoring_func)
-            slot.score_breakdown[func_name] = score
-            total_score += score
+        # Default scorers only read the schedule. A custom scorer may change
+        # it between callbacks, so continue observing its neighbors separately.
+        facts = _active_placement.get()
+        defaults = getattr(self, '_default_scorers', ())
+        scorers = self.scoring_functions
+        share_neighbors = (facts is not None and facts.schedule is schedule
+                           and type(self) is PlanningEngine
+                           and type(schedule) is Schedule
+                           and type(slot.score_breakdown) is dict
+                           and type(scorers) is list and len(scorers) == len(defaults)
+                           and all(map(is_, scorers, defaults))
+                           and (facts._adjacent_window[0] is not slot.start
+                                or facts._adjacent_window[1] is not slot.end))
+        if share_neighbors:
+            facts.reuse_scoring_neighbors = True
+        try:
+            for scoring_func in scorers:
+                score = scoring_func(item, slot, schedule)
+                try:
+                    func_name = scoring_func.__name__
+                except AttributeError:
+                    func_name = str(scoring_func)
+                slot.score_breakdown[func_name] = score
+                total_score += score
+        finally:
+            if share_neighbors:
+                facts.reuse_scoring_neighbors = False
 
         return total_score
 

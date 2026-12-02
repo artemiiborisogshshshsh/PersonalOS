@@ -758,6 +758,13 @@ class LearningLifecycleStore:
                 notification.update(status='pending')
 
 
+class _FiveMinuteHomeworkStarts:
+    def evaluate(self, item, slot, schedule):
+        if item.duration_minutes % 5 == 0 and slot.start.minute % 5 != 0:
+            return float('-inf')
+        return 0.0
+
+
 def plan_learning_preparations(store, settings, now, events, fixed_commitments, existing_blocks=(), *,
                                pinned_slot=None, exact_minutes=False):
     """Plan whole homework across several blocks using the existing engine.
@@ -895,7 +902,18 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
             ))
     grid = (pinned_start if pinned_slot is not None else
             now.replace(minute=now.minute - now.minute % granularity, second=0, microsecond=0))
-    schedule = engine.schedule_items(items, grid, deadline if pinned_slot is not None else horizon_end, granularity)
+    schedule_end = deadline if pinned_slot is not None else horizon_end
+    mixed = granularity == 1 and not exact_minutes and any(item.duration_minutes % 5 == 0 for item in items)
+    if mixed:
+        # Keep minute resolution for exact lengths, but score ordinary starts
+        # on the coarse grid first. All usual constraints still apply.
+        engine.constraints.insert(1, _FiveMinuteHomeworkStarts())
+    schedule = engine.schedule_items(items, grid, schedule_end, granularity)
+    if mixed:
+        engine.constraints.pop(1)
+        # A tight window may require an ordinary item to start off-grid.
+        if schedule.unscheduled_items:
+            schedule = engine.schedule_items(items, grid, schedule_end, granularity)
     if len(items) > 1 and schedule.unscheduled_items:
         # A short early-deadline item can consume the only contiguous slot
         # for a longer item. Retry once, prioritizing the tightest windows.

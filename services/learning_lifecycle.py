@@ -845,17 +845,23 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
     if maximum < 5:
         raise ValueError('Максимальный блок подготовки должен быть не короче 5 минут.')
     exact_minutes = exact_minutes or pinned_slot is not None
-    if not exact_minutes:
-        maximum -= maximum % 5
+    rounded_maximum = maximum - maximum % 5
+    granularity = 1 if exact_minutes else 5
     items, requests = [], {}
     pinned_start = local(pinned_slot) if pinned_slot is not None else None
     for lesson in sorted(requested, key=lambda row: local(row['due_at'])):
         minutes = lesson['remaining_minutes'] or lesson['duration_minutes']
+        # A lesson-level duration is a confirmed user choice. Preserve it
+        # when this homework is placed again after a conflict or replacement.
+        exact_duration = exact_minutes or lesson.get('duration_override') is True
+        block_limit = maximum if exact_duration else rounded_maximum
         chunks = []
         while minutes > 0:
-            chunk = min(maximum, minutes)
-            chunks.append(chunk if exact_minutes else int(ceil(chunk / 5) * 5))
+            chunk = min(block_limit, minutes)
+            chunks.append(chunk if exact_duration else int(ceil(chunk / 5) * 5))
             minutes -= chunk
+        if any(chunk % 5 for chunk in chunks):
+            granularity = 1
         deadline = min(local(lesson['due_at']), horizon_end)
         earliest = max(now, local(lesson['end']))
         if deadline <= earliest:
@@ -887,7 +893,6 @@ def plan_learning_preparations(store, settings, now, events, fixed_commitments, 
                 priority=1_000_000 - int((deadline - now).total_seconds() / 60),
                 metadata={'is_preparation': True, 'deep_work': True, 'cognitive_load': 'medium'},
             ))
-    granularity = 1 if exact_minutes else 5
     grid = (pinned_start if pinned_slot is not None else
             now.replace(minute=now.minute - now.minute % granularity, second=0, microsecond=0))
     schedule = engine.schedule_items(items, grid, deadline if pinned_slot is not None else horizon_end, granularity)

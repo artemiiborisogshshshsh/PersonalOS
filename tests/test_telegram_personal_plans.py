@@ -545,6 +545,55 @@ def test_resize_foreign_commitment_refuses_to_change_estimate(tmp_path):
     assert not operation(app).pending_plan_update
 
 
+def test_pinned_homework_preview_matches_explicit_forty_seven_minutes(tmp_path):
+    from tests.test_learning_calendar import operation, prepare_homework, remote_for, setup
+
+    app, calendar, _, _ = setup(tmp_path)
+    prepare_homework(app, deadline=NOW.replace(day=26, hour=20))
+    resize = app.handle_text('101', 'Измени длительность подготовки по ОС на 47 минут')
+    assert 'стоит в Google Calendar' in app.handle_callback('101', button_for(resize, 'hw_save'))['text']
+    writes = list(calendar.writes)
+
+    preview = app.handle_text('101', 'Буду делать ДЗ по ОС 24 сентября в 18:30 на 47 минут')
+    assert '18:30' in preview['text'] and '19:17' in preview['text']
+    assert calendar.writes == writes
+    token = button_for(preview, 'hw_save')
+    assert 'стоит в Google Calendar' in app.handle_callback('101', token)['text']
+    writes_after = list(calendar.writes)
+    assert 'устарел' in app.handle_callback('101', token)['text'] and calendar.writes == writes_after
+    block, = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')]
+    remote = remote_for(app, calendar, block.id)
+    start = NOW.replace(day=24, hour=18, minute=30)
+    assert datetime.fromisoformat(remote['start']['dateTime']) == start
+    assert datetime.fromisoformat(remote['end']['dateTime']) == start + timedelta(minutes=47)
+
+
+def test_duration_only_edit_keeps_off_grid_start_after_exact_replan(tmp_path):
+    from tests.test_learning_calendar import add_personal_meeting, operation, prepare_homework, remote_for, setup
+
+    app, calendar, _, _ = setup(tmp_path)
+    lesson_id = prepare_homework(app, deadline=NOW.replace(day=24, hour=15, minute=30))
+    initial = app.handle_text('101', 'Измени длительность подготовки по ОС на 47 минут')
+    assert 'стоит в Google Calendar' in app.handle_callback('101', button_for(initial, 'hw_save'))['text']
+    block, = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')]
+    add_personal_meeting(calendar, block.start - timedelta(minutes=2), block.start + timedelta(minutes=17))
+    app.learning.store.add_material(lesson_id, 'Тема: процессы', kind='note')
+    assert 'обновлён' in app.sync_learning()
+    shifted, = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')]
+    assert shifted.start.minute % 5 == 2 and shifted.minutes == 47
+    event_id = remote_for(app, calendar, shifted.id)['id']
+    writes = list(calendar.writes)
+
+    preview = app.handle_text('101', 'Измени длительность подготовки по ОС на 46 минут')
+    assert '13:17–14:03 · 46 мин.' in preview['text']
+    assert calendar.writes == writes
+    assert 'стоит в Google Calendar' in app.handle_callback('101', button_for(preview, 'hw_save'))['text']
+    new = remote_for(app, calendar, shifted.id)
+    assert new['id'] == event_id and datetime.fromisoformat(new['start']['dateTime']) == shifted.start
+    assert datetime.fromisoformat(new['end']['dateTime']) == shifted.start + timedelta(minutes=46)
+    assert len(calendar.writes) == len(writes) + 1
+
+
 def test_stale_preparation_preview_does_not_retarget_other_event(tmp_path):
     from tests.test_learning_calendar import prepare_homework, setup
 
@@ -696,6 +745,110 @@ def test_preparation_text_asks_which_saved_lesson_before_preview(tmp_path):
     changed = [uid for uid in before if before[uid] != after[uid]]
     assert len(changed) == 1
     assert after[changed[0]]['data']['system_source_event_id'] == second['source_personal_id']
+
+
+def test_correcting_preparation_keeps_selected_homework_and_replaces_approval(tmp_path):
+    from copy import deepcopy
+    from tests.test_learning_calendar import operation, prepare_homework, setup
+
+    app, calendar, _, _ = setup(tmp_path)
+    first_id = prepare_homework(app, deadline=NOW.replace(day=26, hour=20))
+    second = next(row for row in app.learning.store.lessons() if row['id'] != first_id)
+    app.learning.store.add_material(second['id'], 'Второе ДЗ', due_at=NOW.replace(day=27, hour=20))
+    assert 'обновлён' in app.sync_learning()
+    saved = deepcopy(operation(app).published_plan['rows'])
+    writes = list(calendar.writes)
+
+    choices = app.handle_text('101', 'Перенеси подготовку по ОС на 26 сентября в 18:30 на 45 минут')
+    picks = [button['callback_data'] for row in choices['buttons'] for button in row
+             if button['callback_data'].startswith('personal:hw_pick:')]
+    initial = app.handle_callback('101', picks[1])
+    assert '18:30–19:15' in initial['text']
+    initial_token = button_for(initial, 'hw_save')
+    prompt = app.handle_callback('101', button_for(initial, 'hw_edit'))
+    assert '25.09' in prompt['text']
+    assert 'устарел' in app.handle_callback('101', initial_token)['text']
+
+    unrelated = app.handle_text('101', 'Встреча завтра в 20:00 на 30 минут')
+    assert 'Личный план:' not in unrelated['text']
+    assert not any(b['callback_data'].startswith('personal:save:') for row in unrelated['buttons'] for b in row)
+    other_subject = app.handle_text('101', 'Подготовка по математике 26 сентября в 19:30')
+    assert 'Укажи новое время или длительность' in other_subject['text']
+    corrected = app.handle_text('101', 'Подготовка 26 сентября в 19:30')
+    assert '26.09 19:30–20:15 · 45 мин.' in corrected['text']
+    assert '25.09' in corrected['text']
+    corrected_token = button_for(corrected, 'hw_save')
+    assert corrected_token != initial_token and calendar.writes == writes
+    assert operation(app).published_plan['rows'] == saved
+    assert 'стоит в Google Calendar' in app.handle_callback('101', corrected_token)['text']
+    assert 'устарел' in app.handle_callback('101', corrected_token)['text']
+
+    changed = operation(app).published_plan['rows']
+    altered, = [uid for uid in saved if changed[uid] != saved[uid]]
+    assert changed[altered]['data']['system_source_event_id'] == second['source_personal_id']
+    assert changed[altered]['event_id'] == saved[altered]['event_id']
+    assert len(calendar.writes) == len(writes) + 1 and changed.keys() == saved.keys()
+
+
+@pytest.mark.parametrize('accept_original', [False, True])
+def test_voice_correction_can_cancel_and_fresh_confirmation_preserves_calendar_edit(tmp_path, monkeypatch,
+                                                                                    accept_original):
+    from copy import deepcopy
+    from tests.test_learning_calendar import operation, prepare_homework, remote_for, setup
+    from tests.test_published_plan_deletions import exact_pairs_reader
+
+    app, calendar, _, _ = setup(tmp_path / 'state')
+    prepare_homework(app, deadline=NOW.replace(day=26, hour=20))
+    bot = InvitedBot('mock-token', tmp_path / 'bot', lambda chat: calendar,
+                     lambda directory, chat, adapter: app)
+    bot.invites.set_access('101', True)
+    monkeypatch.setenv('GROQ_API_KEY', 'mock-key')
+    monkeypatch.setenv('PERSONAL_OS_GROQ_FREE_TIER', '1')
+    spoken_time = '19.30' if accept_original else '6.30'
+    transcribe = Mock(return_value=f'Перенеси подготовку по ОС завтра в {spoken_time}')
+    monkeypatch.setattr('services.invited_beta_runtime.transcribe_voice', transcribe)
+    exact = Mock(side_effect=exact_pairs_reader(calendar))
+    monkeypatch.setattr(calendar, 'get_event_pairs', exact, raising=False)
+    saved = deepcopy(operation(app).published_plan['rows'])
+    writes = list(calendar.writes)
+
+    bot.process_update(envelope(1, '101', '', data='personal:voice'))
+    voice = envelope(2, '101', '')
+    voice['message']['voice'] = {'file_id': 'synthetic-voice', 'duration': 10}
+    transcript = bot.process_update(voice)
+    assert spoken_time in transcript['text']
+    if accept_original:
+        accept = button_for(transcript, 'transcript_accept')
+        proposal = bot.process_update(envelope(4, '101', '', data=accept))
+        assert '19:30–20:30' in proposal['text']
+    else:
+        edit = button_for(transcript, 'transcript_edit')
+        assert 'исправленный текст' in bot.process_update(envelope(3, '101', '', data=edit))['text']
+        proposal = bot.process_update(envelope(4, '101', 'Перенеси подготовку по ОС завтра в 18:30'))
+        assert '18:30–19:30' in proposal['text']
+    correct = bot.process_update(envelope(5, '101', '', data=button_for(proposal, 'hw_edit')))
+    correction = '45 минут' if accept_original else 'Подготовка завтра в 19:30 на 45 минут'
+    resized = bot.process_update(envelope(6, '101', correction))
+    assert '19:30–20:15' in resized['text']
+    cancel_prompt = bot.process_update(envelope(7, '101', '', data=button_for(resized, 'hw_edit')))
+    cancel = bot.process_update(envelope(8, '101', '', data=button_for(cancel_prompt, 'hw_cancel')))
+    assert 'отменено' in cancel['text']
+    for update_id, card in [(9, proposal), (10, resized)]:
+        assert 'устарел' in bot.process_update(envelope(update_id, '101', '', data=button_for(card, 'hw_save')))['text']
+    assert 'исправ' in correct['text'].casefold()
+    assert calendar.writes == writes and operation(app).published_plan['rows'] == saved
+    exact.assert_not_called()
+
+    preview = bot.process_update(envelope(11, '101', 'Перенеси подготовку по ОС завтра в 19:30'))
+    target = next(block for block in operation(app).blocks if block.id.startswith('learning-prep:'))
+    remote_for(app, calendar, target.id).update(summary='Изменено вручную', etag='manual-edit')
+    remote_after_edit = deepcopy(calendar.remote)
+    response = bot.process_update(envelope(12, '101', '', data=button_for(preview, 'hw_save')))
+    assert '/review_calendar' in response['text']
+    exact.assert_called()
+    assert exact.call_args.args[1][target.id] == saved[target.id]['event_id']
+    assert calendar.writes == writes and calendar.remote == remote_after_edit
+    assert operation(app).published_plan['rows'] == saved and not operation(app).pending_plan_update
 
 
 def test_resize_recovery_after_estimate_commit_does_not_bump_revision_twice(tmp_path, monkeypatch):

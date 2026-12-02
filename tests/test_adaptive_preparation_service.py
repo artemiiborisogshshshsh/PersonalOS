@@ -1,14 +1,15 @@
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from models import PersonalEventState, PersonalUniversityEvent
 from services.adaptive_preparation_service import (
     AdaptivePreparationService, CalendarRoute, DraftPlanSyncService,
     DraftCalendarProjector, DraftOperation, DraftPreparationBlock,
-    UserPlanningProfile, calendar_route_for,
+    UserPlanningProfile, _PreparationBusyConstraint, calendar_route_for,
 )
 from services.draft_operation_store import DraftOperationStore
 from services.weekly_plan_service import CommitmentType, FixedCommitment
-from planning_engine import PlanningItem, PlanningItemType
+from planning_engine import PlanningItem, PlanningItemType, Schedule, TimeSlot
 from unittest.mock import Mock
 
 import pytest
@@ -22,6 +23,59 @@ def personal_event(session_type='practical'):
         state=PersonalEventState.CONFIRMED,
         metadata={'session_type': session_type},
     )
+
+
+def test_preparation_busy_constraint_preserves_open_boundaries():
+    beginning = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+
+    def at(minutes):
+        return beginning + timedelta(minutes=minutes)
+
+    constraint = _PreparationBusyConstraint(((at(20), at(25)), (at(0), at(40)),
+                                             (at(50), at(53)), (at(40), at(45))))
+    item = PlanningItem('candidate', 'Preparation', '', PlanningItemType.PREPARATION_BLOCK)
+    schedule = Schedule()
+
+    assert constraint.evaluate(item, TimeSlot(at(-5), at(0)), schedule) == 0.0
+    assert constraint.evaluate(item, TimeSlot(at(25), at(30)), schedule) == float('-inf')
+    assert constraint.evaluate(item, TimeSlot(at(40), at(45)), schedule) == float('-inf')
+    assert constraint.evaluate(item, TimeSlot(at(45), at(50)), schedule) == 0.0
+    assert constraint.evaluate(item, TimeSlot(at(51), at(54)), schedule) == float('-inf')
+    item.flexible = False
+    assert constraint.evaluate(item, TimeSlot(at(51), at(54)), schedule) == 0.0
+
+
+@pytest.mark.parametrize('season', ('spring', 'fall'))
+def test_preparation_busy_constraint_preserves_datetime_comparisons_across_dst(season):
+    new_york = ZoneInfo('America/New_York')
+    if season == 'spring':
+        def wall(hour, minute):
+            return datetime(2026, 3, 8, hour, minute, tzinfo=new_york)
+
+        local = wall(1, 15), wall(2, 15)
+        busy_utc = tuple(value.astimezone(timezone.utc) for value in local)
+        overlap = wall(3, 0), wall(3, 15)
+        free = wall(3, 15), wall(3, 30)
+    else:
+        def wall(hour, minute, fold=0):
+            return datetime(2026, 11, 1, hour, minute, tzinfo=new_york, fold=fold)
+
+        local = wall(0, 0), wall(1, 0, fold=1)
+        busy_utc = (datetime(2026, 11, 1, 4, 15, tzinfo=timezone.utc),
+                    datetime(2026, 11, 1, 5, 15, tzinfo=timezone.utc))
+        overlap = wall(1, 0), wall(1, 15)
+        free = wall(1, 0, fold=1), wall(1, 15, fold=1)
+
+    constraint = _PreparationBusyConstraint((local, busy_utc))
+    item = PlanningItem('candidate', 'Preparation', '', PlanningItemType.PREPARATION_BLOCK)
+    schedule = Schedule()
+    for zone in (new_york, timezone.utc):
+        assert constraint.evaluate(
+            item, TimeSlot(*(value.astimezone(zone) for value in overlap)), schedule,
+        ) == float('-inf')
+        assert constraint.evaluate(
+            item, TimeSlot(*(value.astimezone(zone) for value in free)), schedule,
+        ) == 0.0
 
 
 def test_saturday_preference_is_found_from_a_weekday():

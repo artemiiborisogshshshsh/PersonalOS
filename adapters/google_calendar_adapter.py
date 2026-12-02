@@ -14,7 +14,7 @@ import google_auth_httplib2
 from google_auth_oauthlib.flow import InstalledAppFlow
 import httplib2
 from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
+from googleapiclient.errors import BatchError, HttpError
 from googleapiclient.http import HttpRequest
 from services.preview_timing import preview_stage
 from services.sync_retry import retry_read, transient_error
@@ -287,16 +287,59 @@ class GoogleCalendarAdapter(CalendarAdapter):
         """
         if self.service is None:
             raise RuntimeError('Adapter not initialized')
+        return self._calendar_list_pages(self._calendar_list_request(None).execute())
+
+    def _calendar_list_request(self, page_token):
+        return self.service.calendarList().list(pageToken=page_token, maxResults=250)
+
+    def _calendar_list_pages(self, response):
         calendars: List[Dict[str, Any]] = []
-        page_token = None
         while True:
-            response = self.service.calendarList().list(
-                pageToken=page_token,
-            ).execute()
             calendars.extend(response.get('items', []))
             page_token = response.get('nextPageToken')
             if not page_token:
                 return calendars
+            response = self._calendar_list_request(page_token).execute()
+
+    def prefetch_preview_availability(self, calendar_hints, start, end):
+        """Batch the fresh calendar list with first event pages for known IDs."""
+        if self.service is None:
+            raise RuntimeError('Adapter not initialized')
+        # Nine event pages plus CalendarList stay within the availability batch limit.
+        calendar_ids = list(dict.fromkeys(calendar_hints))[:9]
+        entries = [(None, self._calendar_list_request(None))]
+        entries.extend((calendar_id, self._availability_request(calendar_id, None, start, end))
+                       for calendar_id in calendar_ids)
+        try:
+            observed = self._execute_read_batch(
+                entries, 'calendar_availability_prefetch_http_batch', defer_errors=True)
+        except Exception as error:
+            status = getattr(getattr(error, 'resp', None), 'status', None)
+            unsupported_batch = status in {400, 404, 405, 413, 415, 501}
+            if not transient_error(error) and (
+                    status in {401, 403} or not (isinstance(error, BatchError) or unsupported_batch)):
+                raise
+            return self.list_visible_calendars(), {}
+        first_page, error = observed[None]
+        if error is not None:
+            if transient_error(error):
+                return self.list_visible_calendars(), {}
+            raise error
+        calendars = self._calendar_list_pages(first_page)
+        pages = {}
+        for calendar in calendars:
+            calendar_id = calendar.get('id')
+            if not calendar_id or calendar_id not in observed:
+                continue
+            page, error = observed[calendar_id]
+            if error is not None and transient_error(error):
+                continue
+            # Batch members may run in either order. If the role changed
+            # between the event read and the list, read the events again.
+            if page is not None and page.get('accessRole') != calendar.get('accessRole'):
+                continue
+            pages[calendar_id] = (page, error)
+        return calendars, pages
 
     def calendar_is_accessible(self, calendar_id: str) -> bool:
         """Only collection 404 means this saved binding is unavailable."""
@@ -425,23 +468,36 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if not page_token:
                 return events
 
-    def list_availability_events(self, calendar_ids, start, end):
+    def _availability_request(self, calendar_id, page_token, start, end):
+        return self.service.events().list(
+            calendarId=calendar_id, pageToken=page_token,
+            timeMin=self._format_datetime(start), timeMax=self._format_datetime(end),
+            singleEvents=True, orderBy='startTime', maxResults=2500,
+            fields='accessRole,nextPageToken,items(id,status,summary,description,start(dateTime),end(dateTime))',
+        )
+
+    def list_availability_events(self, calendar_ids, start, end, *, first_pages=None):
         """Read fresh event intervals across calendars, following each calendar's own pages."""
         if self.service is None:
             raise RuntimeError('Adapter not initialized')
         events = {calendar_id: [] for calendar_id in calendar_ids}
-        pending = [(calendar_id, None) for calendar_id in events]
-        query = {
-            'timeMin': self._format_datetime(start), 'timeMax': self._format_datetime(end),
-            'singleEvents': True, 'orderBy': 'startTime', 'maxResults': 2500,
-            'fields': 'nextPageToken,items(id,status,summary,description,start(dateTime),end(dateTime))',
-        }
+        first_pages = first_pages or {}
+        pending = []
+        for calendar_id in events:
+            page, error = first_pages.get(calendar_id, (None, None))
+            if error is not None:
+                raise error
+            if page is None:
+                pending.append((calendar_id, None))
+            else:
+                events[calendar_id].extend(page.get('items', []))
+                if page.get('nextPageToken'):
+                    pending.append((calendar_id, page['nextPageToken']))
         while pending:
             next_pages = []
             # A single calendar page may contain thousands of events. Bound each response batch.
             for offset in range(0, len(pending), 10):
-                requests = [(calendar_id, self.service.events().list(
-                    calendarId=calendar_id, pageToken=token, **query))
+                requests = [(calendar_id, self._availability_request(calendar_id, token, start, end))
                     for calendar_id, token in pending[offset:offset + 10]]
                 if len(requests) == 1:
                     calendar_id, request = requests[0]
@@ -955,7 +1011,7 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 pairs.update(self.get_event_pairs(calendar_id, exact))
         return pairs
 
-    def _execute_read_batch(self, entries, stage, *, allow_missing=()):
+    def _execute_read_batch(self, entries, stage, *, allow_missing=(), defer_errors=False):
         observed = {}
         batch = self.service.new_batch_http_request()
         for index, (key, request) in enumerate(entries):
@@ -964,6 +1020,8 @@ class GoogleCalendarAdapter(CalendarAdapter):
             batch.add(request, request_id=str(index), callback=received)
         with preview_stage(stage):
             batch.execute()
+        if defer_errors:
+            return observed
         errors = [(key, error) for key, (_, error) in observed.items() if error is not None]
         # A permission or other permanent failure takes precedence over a transient error.
         for key, error in errors:

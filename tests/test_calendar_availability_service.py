@@ -30,9 +30,12 @@ class AvailabilityPages:
     def events(self):
         return self
 
+    def calendarList(self):
+        return self
+
     def list(self, **query):
         self.queries.append(query)
-        key = (query['calendarId'], query.get('pageToken'))
+        key = (query.get('calendarId'), query.get('pageToken'))
 
         def execute():
             self.round_trips.append([key])
@@ -122,30 +125,171 @@ def test_transient_availability_error_refreshes_the_whole_page_batch(monkeypatch
     google.service._http.close.assert_called_once()
 
 
-def test_telegram_previews_and_approval_load_fresh_availability_in_batches(tmp_path, monkeypatch):
+def test_stable_preview_reads_current_calendar_list_and_busy_events_in_one_round_trip():
+    calendars = [{'id': 'study', 'summary': 'Учёба'}, {'id': 'work', 'summary': 'Работа'}]
+    pages = {(None, None): {'items': calendars}, ('study', None): {'items': []},
+             ('work', None): {'items': [_event('meeting', 'Встреча', '2026-09-03T10:00:00Z',
+                                             '2026-09-03T11:00:00Z')]}}
+    start, end = datetime(2026, 9, 1, tzinfo=timezone.utc), datetime(2026, 9, 8, tzinfo=timezone.utc)
+    google = GoogleCalendarAdapter()
+    google.service = AvailabilityPages(lambda cal, token: pages[(cal, token)])
+    service = CalendarAvailabilityService(google)
+    expected = service.load(start, end)
+    assert google.service.round_trips == [[(None, None)], [('study', None), ('work', None)]]
+
+    google.service.round_trips.clear()
+    listed, first_pages = google.prefetch_preview_availability(['study', 'work', 'study'], start, end)
+
+    assert service.load(start, end, calendars=listed, first_pages=first_pages) == expected
+    assert google.service.round_trips == [[(None, None), ('study', None), ('work', None)]]
+
+
+def test_preview_only_reuses_fresh_visible_calendars_and_skips_removed_errors():
+    def read(cal, token):
+        if cal == 'removed':
+            raise HttpError(Response({'status': '403'}), b'{}')
+        return pages[(cal, token)]
+
+    pages = {(None, None): {'items': [{'id': 'study'}], 'nextPageToken': 'other'},
+             (None, 'other'): {'items': [{'id': 'added'}]},
+             ('study', None): {'items': [], 'nextPageToken': 'more'},
+             ('study', 'more'): {'items': [_event('class', 'Пара', '2026-09-03T11:00:00Z',
+                                                '2026-09-03T12:00:00Z')]},
+             ('added', None): {'items': [_event('new', 'Встреча', '2026-09-03T10:00:00Z',
+                                               '2026-09-03T11:00:00Z')]}}
+    start, end = datetime(2026, 9, 1, tzinfo=timezone.utc), datetime(2026, 9, 8, tzinfo=timezone.utc)
+    google = GoogleCalendarAdapter()
+    google.service = AvailabilityPages(read)
+
+    listed, first_pages = google.prefetch_preview_availability(['study', 'removed'], start, end)
+    events = CalendarAvailabilityService(google).load(start, end, calendars=listed, first_pages=first_pages)
+
+    assert set(first_pages) == {'study'}
+    assert [(event.calendar_id, event.event_id) for event in events] == [('study', 'class'), ('added', 'new')]
+    assert google.service.round_trips == [[(None, None), ('study', None), ('removed', None)],
+                                          [(None, 'other')], [('study', 'more'), ('added', None)]]
+
+
+def test_preview_rechecks_event_page_when_calendar_list_reports_a_different_access_role():
+    reads = iter([{'accessRole': 'writer', 'items': [{'id': 'private'}]},
+                  {'accessRole': 'reader', 'items': [{'id': 'visible'}]}])
+    start, end = datetime(2026, 9, 1), datetime(2026, 9, 8)
+    google = GoogleCalendarAdapter()
+    google.service = AvailabilityPages(lambda cal, _: next(reads) if cal else {
+        'items': [{'id': 'study', 'accessRole': 'reader'}]})
+
+    listed, first_pages = google.prefetch_preview_availability(['study'], start, end)
+
+    assert listed == [{'id': 'study', 'accessRole': 'reader'}] and first_pages == {}
+    assert google.list_availability_events(['study'], start, end, first_pages=first_pages) == {
+        'study': [{'id': 'visible'}]}
+    assert google.service.round_trips == [[(None, None), ('study', None)], [('study', None)]]
+
+
+def test_preview_batch_keeps_a_bounded_first_wave_without_omitting_any_calendar():
+    ids = [f'calendar-{index}' for index in range(12)]
+    start, end = datetime(2026, 9, 1), datetime(2026, 9, 8)
+    google = GoogleCalendarAdapter()
+    google.service = AvailabilityPages(lambda cal, _: {'items': [{'id': cal}]} if cal else {
+        'items': [{'id': calendar_id} for calendar_id in ids]})
+
+    _, first_pages = google.prefetch_preview_availability(ids, start, end)
+
+    assert google.list_availability_events(ids, start, end, first_pages=first_pages) == {
+        calendar_id: [{'id': calendar_id}] for calendar_id in ids}
+    assert google.service.round_trips == [[(None, None), *((cal, None) for cal in ids[:9])],
+                                          [(cal, None) for cal in ids[9:]]]
+
+
+@pytest.mark.parametrize('status', [401, 403, 404, 503])
+def test_preview_applies_existing_access_and_retry_rules_to_required_event_pages(status):
+    error = HttpError(Response({'status': str(status)}), b'{}')
+    attempts = 0
+
+    def read(cal, token):
+        nonlocal attempts
+        if cal is None:
+            return {'items': [{'id': 'study'}]}
+        attempts += 1
+        if attempts == 1:
+            raise error
+        return {'items': []}
+
+    start, end = datetime(2026, 9, 1), datetime(2026, 9, 8)
+    google = GoogleCalendarAdapter()
+    google.service = AvailabilityPages(read)
+    listed, first_pages = google.prefetch_preview_availability(['study'], start, end)
+
+    if status == 503:
+        assert CalendarAvailabilityService(google).load(start, end, calendars=listed, first_pages=first_pages) == []
+        assert attempts == 2
+    else:
+        with pytest.raises(HttpError) as error_info:
+            CalendarAvailabilityService(google).load(start, end, calendars=listed, first_pages=first_pages)
+        assert error_info.value is error
+        assert attempts == 1
+
+
+@pytest.mark.parametrize('status', [401, 403, 413, 503])
+def test_preview_batch_rejection_rechecks_calendar_list_only_for_recoverable_errors(status):
+    start, end = datetime(2026, 9, 1), datetime(2026, 9, 8)
+    google = GoogleCalendarAdapter()
+    listed = [{'id': 'study'}]
+    google.service = AvailabilityPages(lambda cal, token: {'items': listed})
+    batch = google.service.new_batch_http_request()
+    error = HttpError(Response({'status': str(status)}), b'{}')
+    batch.execute = Mock(side_effect=error)
+    google.service.new_batch_http_request = Mock(return_value=batch)
+
+    if status in {401, 403}:
+        with pytest.raises(HttpError) as error_info:
+            google.prefetch_preview_availability(['study'], start, end)
+        assert error_info.value is error
+        assert google.service.round_trips == []
+    else:
+        assert google.prefetch_preview_availability(['study'], start, end) == (listed, {})
+        assert google.service.round_trips == [[(None, None)]]
+
+
+def test_telegram_previews_and_approval_load_fresh_availability_in_batches(tmp_path, monkeypatch, caplog):
+    from services.preview_timing import measure_preview
     from tests.test_closed_beta_runtime import confirmation
     from tests.test_published_plan_updates import setup, move
 
     app, calendar, content, _ = setup(tmp_path)
     calendar.calendars.update({'work': 'work', 'personal': 'personal'})
     personal = []
+
+    def read(cal, token):
+        if cal is None:
+            return {'items': calendar.list_visible_calendars()}
+        events = personal if cal == 'personal' else [
+            event for (calendar_id, _), event in calendar.remote.items() if calendar_id == cal]
+        return {'items': events}
+
     google = GoogleCalendarAdapter()
-    google.service = AvailabilityPages(lambda cal, _: {'items': personal} if cal == 'personal' else {
-        'items': [event for (calendar_id, _), event in calendar.remote.items() if calendar_id == cal]})
+    google.service = AvailabilityPages(read)
     monkeypatch.setattr(type(calendar), 'list_availability_events',
-                        lambda self, ids, start, end: google.list_availability_events(ids, start, end), raising=False)
+                        lambda self, *args, **kwargs: google.list_availability_events(*args, **kwargs), raising=False)
+    monkeypatch.setattr(type(calendar), 'prefetch_preview_availability',
+                        lambda self, *args: google.prefetch_preview_availability(*args), raising=False)
     writes = list(calendar.writes)
     assert 'Изменений и повторных записей нет' in app.handle_text('101', '/weekly_preview')['text']
+    first_preview_trip_count = len(google.service.round_trips)
     move(content)
-    preview = app.handle_text('101', '/update_schedule')
+    caplog.set_level('INFO', logger='services.preview_timing')
+    with measure_preview({'message': {'text': '/update_schedule'}}):
+        preview = app.handle_text('101', '/update_schedule')
     assert preview['buttons'] and calendar.writes == writes
-    assert len(google.service.round_trips) == 2
-    assert all({cal for cal, _ in batch} == set(calendar.calendars) for batch in google.service.round_trips)
+    assert google.service.round_trips[first_preview_trip_count:] == [
+        [(None, None), *((cal, None) for cal in calendar.calendars)],
+    ]
+    assert 'google_wait_ms=' in caplog.text and 'google_prefetch_ms=' in caplog.text
     prep = next(row['data'] for row in app.pending[3]['rows'].values() if row['kind'] == 'preparation')
     personal.append(_event('new', 'New meeting', prep['dtstart'], prep['dtend']))
     result = app.handle_callback('101', confirmation(preview))
     assert 'конфликт' in result['text'].lower() and calendar.writes == writes
-    assert len(google.service.round_trips) == 3
+    assert google.service.round_trips[first_preview_trip_count + 1:] == [[(cal, None) for cal in calendar.calendars]]
 
 
 def test_all_visible_google_calendar_events_are_hard_commitments():

@@ -56,15 +56,16 @@ class CalendarAvailabilityService:
             name.casefold() for name in excluded_calendar_names
         }
 
-    def load(self, start: datetime, end: datetime, *, calendars=None) -> List[CalendarBusyEvent]:
+    def load(self, start: datetime, end: datetime, *, calendars=None, first_pages=None) -> List[CalendarBusyEvent]:
         result: List[CalendarBusyEvent] = []
         if calendars is None:
             calendars = self.calendar_adapter.list_visible_calendars()
         calendars = [calendar for calendar in calendars if calendar.get('id')]
         grouped = None
         if calendars and callable(getattr(type(self.calendar_adapter), 'list_availability_events', None)):
+            options = {'first_pages': first_pages} if first_pages else {}
             grouped = self.calendar_adapter.list_availability_events(
-                [calendar['id'] for calendar in calendars], start, end)
+                [calendar['id'] for calendar in calendars], start, end, **options)
         for calendar in calendars:
             calendar_id = calendar['id']
             calendar_name = calendar.get('summary', '')

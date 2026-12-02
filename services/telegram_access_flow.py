@@ -72,7 +72,6 @@ class TelegramAccessFlow:
     def status(self):
         user = self.app.account.id
         now = self.app.now()
-        self.store.ensure_user(user, now=now)
         status = self.store.status(user, now=now)
         # Existing beta users receive a whole trial on first observation. For
         # new users only the successfully committed projection starts the trial.

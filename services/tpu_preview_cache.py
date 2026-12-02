@@ -10,13 +10,14 @@ from threading import Condition
 from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
 
-from services.preview_timing import preview_stage
+from services.preview_timing import preview_stage, record_stage
 from services.tpu_schedule_source import current_tpu_group_page_url, TPU_HOST
 from services.university_schedule_source import UniversityScheduleFetchError
 
 
 _read_mode = ContextVar('tpu_read_mode', default='fresh')
 _background_wave = ContextVar('tpu_background_wave', default=None)
+_prefetched_read = ContextVar('tpu_prefetched_read', default=None)
 # Order requests and exports even when several are admitted in the same clock tick.
 _observation_order = count()
 
@@ -50,6 +51,50 @@ def shared_tpu_observation(*, background=False):
         _read_mode.reset(token)
 
 
+def is_tpu_display_observation():
+    return _read_mode.get() == 'display'
+
+
+@contextmanager
+def use_prefetched_tpu_read(prefetched):
+    """Make an already selected export available only to the authoritative read."""
+    token = _prefetched_read.set(prefetched)
+    try:
+        yield
+    finally:
+        _prefetched_read.reset(token)
+
+
+@dataclass
+class _PendingLoad:
+    order: int = field(default_factory=lambda: next(_observation_order))
+    future: Future = field(default_factory=Future)
+    began_at: float | None = None
+    finished_at: float | None = None
+
+
+@dataclass(frozen=True)
+class _PrefetchedRead:
+    cache: 'TpuPreviewCache'
+    page: str
+    pending: _PendingLoad
+    deadline: float
+    wait_stage: str
+
+    @contextmanager
+    def during_lookup(self):
+        started = monotonic()
+        try:
+            yield
+        finally:
+            ended = monotonic()
+            began_at, finished_at = self.pending.began_at, self.pending.finished_at
+            if finished_at is not None:
+                ended = min(ended, finished_at)
+            overlap = 0 if began_at is None else max(0, ended - max(started, began_at))
+            record_stage('tpu_prefetch_overlap', overlap)
+
+
 class TpuPreviewCache:
     TTL = 15 * 60
     FAILURE_COOLDOWN = 10
@@ -71,14 +116,45 @@ class TpuPreviewCache:
         wave = _background_wave.get() if mode == 'wave' else None
         return self.get(location, load, fresh=mode != 'display', wave=wave)
 
+    @staticmethod
+    def _page(location, now):
+        path = urlsplit(current_tpu_group_page_url(location, now)).path
+        return urlunsplit(('https', TPU_HOST, path, '', ''))
+
+    def prefetch(self, location, load):
+        """Start or join a cold display read without waiting for capacity or bytes."""
+        if not is_tpu_display_observation():
+            return None
+        now = datetime.now(timezone.utc)
+        page = self._page(location, now)
+        with self._lock:
+            stamp = monotonic()
+            entry = self._entries.get(page)
+            if entry is not None and entry[0] > stamp:
+                return None
+            pending = self._pending.get(page)
+            wait_stage = 'tpu_cache_wait'
+            if pending is None:
+                if self._retry_after.get(page, 0) > stamp or len(self._pending) >= self.MAX_FETCHES:
+                    return None
+                pending = self._start(page, now, load)
+                wait_stage = 'tpu_fetch_wait'
+            return _PrefetchedRead(self, page, pending, stamp + self.FETCH_TIMEOUT, wait_stage)
+
     def get(self, location, load, *, fresh=False, wave=None):
         since = wave.since if wave is not None else None
         if fresh and since is None:
             since = next(_observation_order)
         deadline = monotonic() + (self.FRESH_TIMEOUT if fresh else self.FETCH_TIMEOUT)
         now = datetime.now(timezone.utc)
-        path = urlsplit(current_tpu_group_page_url(location, now)).path
-        page = urlunsplit(('https', TPU_HOST, path, '', ''))
+        page = self._page(location, now)
+        prefetched = _prefetched_read.get() if since is None and is_tpu_display_observation() else None
+        if prefetched is not None and prefetched.cache is self and prefetched.page == page:
+            with preview_stage('tpu_prefetch_wait'), preview_stage(prefetched.wait_stage):
+                try:
+                    return prefetched.pending.future.result(timeout=max(0, prefetched.deadline - monotonic()))
+                except TimeoutError as error:
+                    raise UniversityScheduleFetchError('TPU preview fetch exceeded total wait limit') from error
         while True:
             with self._lock:
                 stamp = monotonic()
@@ -103,21 +179,13 @@ class TpuPreviewCache:
                         with preview_stage('tpu_capacity_wait'):
                             self._lock.wait(timeout=deadline - stamp)
                         continue
-                    future = Future()
-                    started = next(_observation_order)
-                    pending = self._pending[page] = (started, future)
-                    try:
-                        self._executor.submit(copy_context().run, self._load, page, now, load, started, future)
-                    except RuntimeError as error:
-                        del self._pending[page]
-                        raise UniversityScheduleFetchError('TPU preview fetch unavailable') from error
+                    pending = self._start(page, now, load)
                     wait_stage = 'tpu_fetch_wait'
-                started, future = pending
-                suitable = since is None or started >= since
+                suitable = since is None or pending.order >= since
 
             with preview_stage(wait_stage):
                 try:
-                    content = future.result(timeout=max(0, deadline - monotonic()))
+                    content = pending.future.result(timeout=max(0, deadline - monotonic()))
                 except TimeoutError as error:
                     if wave is not None and len(wave.failed_pages) < self.MAX_ENTRIES:
                         wave.failed_pages.add(page)
@@ -133,27 +201,39 @@ class TpuPreviewCache:
             # A load started before this mandatory check. Recheck under the lock:
             # all callers that waited on it can join one sufficiently recent successor.
 
-    def _load(self, page, now, load, started, pending):
+    def _start(self, page, now, load):
+        pending = self._pending[page] = _PendingLoad()
+        try:
+            self._executor.submit(copy_context().run, self._load, page, now, load, pending)
+        except RuntimeError as error:
+            del self._pending[page]
+            raise UniversityScheduleFetchError('TPU preview fetch unavailable') from error
+        return pending
+
+    def _load(self, page, now, load, pending):
+        pending.began_at = monotonic()
         try:
             content = load(page, now)
         except BaseException as error:
             with self._lock:
+                pending.finished_at = monotonic()
                 del self._pending[page]
                 self._retry_after[page] = monotonic() + self.FAILURE_COOLDOWN
                 self._retry_after.move_to_end(page)
                 if len(self._retry_after) > self.MAX_ENTRIES:
                     self._retry_after.popitem(last=False)
-                pending.set_exception(error)
+                pending.future.set_exception(error)
                 self._lock.notify_all()
         else:
             with self._lock:
+                pending.finished_at = monotonic()
                 self._retry_after.pop(page, None)
-                self._entries[page] = (monotonic() + self.TTL, started, content)
+                self._entries[page] = (pending.finished_at + self.TTL, pending.order, content)
                 self._entries.move_to_end(page)
                 if len(self._entries) > self.MAX_ENTRIES:
                     self._entries.popitem(last=False)
                 del self._pending[page]
-                pending.set_result(content)
+                pending.future.set_result(content)
                 self._lock.notify_all()
 
 

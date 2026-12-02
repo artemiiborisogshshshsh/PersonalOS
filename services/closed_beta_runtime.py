@@ -175,7 +175,7 @@ class CalendarNotConnected(RuntimeError):
     """The user must complete or repeat Google Calendar OAuth."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _PilotScheduleExport:
     content: bytes
     rows: tuple[MappingProxyType, ...]

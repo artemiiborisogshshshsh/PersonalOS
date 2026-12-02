@@ -5,6 +5,7 @@ import requests
 from googleapiclient.errors import HttpError
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from contextvars import copy_context
 import asyncio
 import logging
@@ -36,7 +37,10 @@ from services.class_calendar_recovery import inspect_recovery, apply_recovery, j
 from services.schedule_source_service import ScheduleSourceService
 from services.telegram_onboarding_handler import TelegramOnboardingHandler
 from services.telegram_schedule_bot import TelegramScheduleBot
-from services.tpu_preview_cache import shared_tpu_observation, tpu_background_wave, tpu_preview_cache
+from services.tpu_preview_cache import (
+    is_tpu_display_observation, shared_tpu_observation, tpu_background_wave, tpu_preview_cache,
+    use_prefetched_tpu_read,
+)
 from services.tpu_schedule_source import fetch_tpu_group_schedule, tpu_group_identity_namespace
 from services.university_schedule_source import UniversityScheduleFetchError
 from services.university_snapshot_store import UniversitySnapshotStore, ProtectedHistoryConflict
@@ -169,6 +173,11 @@ class PilotSource(ScheduleSourceService):
         super().__init__(state_store)
         self.fetcher = fetcher
         self._parsed_export = (None, ())
+
+    def prefetch_export(self, source):
+        if source.kind == 'tpu_group_page' and self.fetcher is fetch_tpu_group_schedule:
+            return tpu_preview_cache.prefetch(source.location, self._fetch)
+        return None
 
     def _read(self, source):
         if source.kind == 'local_file':
@@ -523,6 +532,9 @@ class ClosedBetaApplication:
     def _connection_calendars(self):
         if not self._initialize_calendar():
             return None
+        return self._list_visible_calendars()
+
+    def _list_visible_calendars(self):
         # The pilot adapter authenticates without creating a calendar.
         calendars = self.adapter.list_visible_calendars()
         self._last_calendar_list = calendars
@@ -1243,7 +1255,7 @@ class ClosedBetaApplication:
 
     def _inputs(self, *, allow_source_review=False, allow_replacement_review=False,
                 check_calendar=True, preview_calendars=None, read_calendars=None,
-                planning_window=None, first_availability_pages=None):
+                planning_window=None, first_availability_pages=None, tpu_prefetch=None):
         """Fill the optional preview list from this request's connection check."""
         self._input_signature_context = None
         self.verified_tpu_moves = {}
@@ -1252,7 +1264,8 @@ class ClosedBetaApplication:
         zone = now.tzinfo
         def source_inputs():
             with preview_stage('source_inputs'):
-                return self._reconcile_plan_inputs(settings, zone, now, allow_source_review, allow_replacement_review)
+                return self._reconcile_plan_inputs(settings, zone, now, allow_source_review,
+                                                   allow_replacement_review, tpu_prefetch)
 
         def availability(calendars):
             with preview_stage('calendar_availability'):
@@ -1283,10 +1296,12 @@ class ClosedBetaApplication:
         self.verified_tpu_moves = verified_moves
         return settings, now, events, signature, busy
 
-    def _reconcile_plan_inputs(self, settings, zone, now, allow_source_review, allow_replacement_review):
+    def _reconcile_plan_inputs(self, settings, zone, now, allow_source_review, allow_replacement_review,
+                               tpu_prefetch=None):
         state = self.source.state_store.load(self.account.id)
         source = state.sources[state.active_source_id]
-        with preview_stage('source_fetch'):
+        prefetched_read = tpu_prefetch[1] if tpu_prefetch is not None and tpu_prefetch[0] == source else None
+        with preview_stage('source_fetch'), use_prefetched_tpu_read(prefetched_read):
             raw = self._source_events(source)
         def local(value):
             return value.astimezone(zone) if value.tzinfo else value.replace(tzinfo=zone)
@@ -1631,11 +1646,24 @@ class ClosedBetaApplication:
         return bool(context and actual == context[0]
                     and (expected == actual or expected in context[1]))
 
-    def _source_only_inputs(self, *, allow_source_review=False, allow_replacement_review=False):
+    def _source_only_inputs(self, *, allow_source_review=False, allow_replacement_review=False,
+                            tpu_prefetch=None):
         """Revalidate source decisions without an unrelated Calendar availability read."""
         return self._inputs(allow_source_review=allow_source_review,
                             allow_replacement_review=allow_replacement_review,
-                            check_calendar=False)
+                            check_calendar=False, tpu_prefetch=tpu_prefetch)
+
+    def _prefetch_active_tpu_export(self):
+        if not is_tpu_display_observation() or not isinstance(self.source, PilotSource):
+            return None
+        try:
+            state = self.source.state_store.load(self.account.id)
+            source = state.sources[state.active_source_id]
+            prefetched_read = self.source.prefetch_export(source)
+        except (KeyError, OSError, TypeError, ValueError, UniversityScheduleFetchError):
+            # Source errors belong to the authoritative read after binding is checked.
+            return None
+        return (source, prefetched_read) if prefetched_read is not None else None
 
     @preview_stage('preview_total')
     def preview(self, *, background=False):
@@ -1671,27 +1699,34 @@ class ClosedBetaApplication:
         read_calendars = None
         planning_window = None
         first_availability_pages = None
+        tpu_prefetch = None
         relaxed = bool(operation and operation.published_plan.get('replacement_needs_publication'))
         try:
             if bound_id:
                 journal = operation.pending_plan_update
                 with preview_stage('calendar_availability'), preview_stage('bound_lookup'):
+                    if not self._initialize_calendar():
+                        raise CalendarNotConnected()
                     prefetch = getattr(type(self.adapter), 'prefetch_preview_availability', None)
-                    if not journal and callable(prefetch):
-                        if not self._initialize_calendar():
-                            raise CalendarNotConnected()
+                    batch_availability = not journal and callable(prefetch)
+                    if batch_availability:
                         planning_window = self._planning_window()
                         settings, now = planning_window
-                        hints = [bound_id, *(item['id'] for item in self._last_calendar_list or () if item.get('id'))]
-                        listed, first_availability_pages = self.adapter.prefetch_preview_availability(
-                            hints, now, settings.profile.planning_horizon_end(now))
-                        self._last_calendar_list = listed
-                    else:
-                        listed = self._connection_calendars()
-                    if listed is None:
-                        raise CalendarNotConnected()
-                    with preview_stage('calendar_bound_probe'):
-                        read_calendars, accessible = calendars_with_binding(self.adapter, listed, bound_id)
+                    if (not background and not journal and not operation.projection_pending
+                            and not operation.pending_calendar_writes):
+                        tpu_prefetch = self._prefetch_active_tpu_export()
+                    with (tpu_prefetch[1].during_lookup() if tpu_prefetch is not None else nullcontext()):
+                        if batch_availability:
+                            hints = [bound_id, *(item['id'] for item in self._last_calendar_list or () if item.get('id'))]
+                            listed, first_availability_pages = self.adapter.prefetch_preview_availability(
+                                hints, now, settings.profile.planning_horizon_end(now))
+                            self._last_calendar_list = listed
+                        else:
+                            listed = self._list_visible_calendars()
+                        if listed is None:
+                            raise CalendarNotConnected()
+                        with preview_stage('calendar_bound_probe'):
+                            read_calendars, accessible = calendars_with_binding(self.adapter, listed, bound_id)
                 can_replace = (callable(getattr(self.adapter, 'create_replacement_calendar', None))
                                and not class_recovery_path(self).exists())
                 ordinary_partial = bool(journal and not journal.get('kind') and journal.get('signature'))
@@ -1700,7 +1735,7 @@ class ClosedBetaApplication:
                     if background:
                         return self.reply('Прежний календарь недоступен. Открой /update_schedule в Telegram.')
                     settings, now, events, signature, _ = self._source_only_inputs(
-                        allow_source_review=True, allow_replacement_review=True)
+                        allow_source_review=True, allow_replacement_review=True, tpu_prefetch=tpu_prefetch)
                     with preview_stage('calendar_availability'):
                         busy = CalendarAvailabilityService(self.adapter, excluded_calendar_names=()).load(
                             now, settings.profile.planning_horizon_end(now), calendars=listed)
@@ -1724,6 +1759,7 @@ class ClosedBetaApplication:
             settings, now, events, signature, busy = self._inputs(
                 preview_calendars=preview_calendars, read_calendars=read_calendars,
                 planning_window=planning_window, first_availability_pages=first_availability_pages,
+                tpu_prefetch=tpu_prefetch,
                 allow_source_review=relaxed, allow_replacement_review=relaxed)
         except CalendarNotConnected:
             if background and not self._calendar_disconnected():

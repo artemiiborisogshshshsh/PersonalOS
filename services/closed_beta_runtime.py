@@ -1630,7 +1630,7 @@ class ClosedBetaApplication:
                     paths = (self.snapshot.path, prefs_path, self.operations.path)
                     revisions = _file_revisions(paths)
                     namespace = tpu_group_identity_namespace(source.location)
-                    snapshot = self.snapshot._load() if revisions is not None else None
+                    snapshot = self.snapshot._load(capture_payload=True) if revisions is not None else None
                     if (snapshot and snapshot['source_events'] and snapshot['identity_namespace'] == namespace
                             and prefetched_read.is_pending()):
                         previous = _planning_source_rows(snapshot['source_events'], zone)
@@ -1654,15 +1654,18 @@ class ClosedBetaApplication:
         with preview_stage('source_fetch'), use_prefetched_tpu_read(prefetched_read):
             raw = self._source_events(source)
         raw = _planning_source_rows(raw, zone)
+        result = None
         if (candidate is not None and candidate[0] == [self.snapshot._source_to_dict(event) for event in raw]
                 and revisions == _file_revisions(paths)):
-            _, raw, prefs, operations, projection = candidate
+            _, projected_raw, prefs, operations, projection = candidate
             prepared, *context = projection
             with preview_stage('snapshot_reconcile'):
                 result = self.snapshot.save_reconciliation(prepared)
-            record_stage('speculative_snapshot_hit', 0)
-        else:
-            snapshot = self.snapshot._load()
+            if result is not None:
+                raw = projected_raw
+                record_stage('speculative_snapshot_hit', 0)
+        if result is None:
+            snapshot = self.snapshot._load(capture_payload=True)
             if not snapshot['source_events']:
                 self.handler.initialize_attendance_defaults(raw)
             prefs = AttendancePreferenceStore.load(prefs_path)

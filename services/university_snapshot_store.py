@@ -38,6 +38,12 @@ class UniversityReconciliationResult:
     affected_count: int
 
 
+@dataclass(frozen=True)
+class PreparedUniversityReconciliation:
+    result: UniversityReconciliationResult
+    payload: str
+
+
 class ProtectedHistoryConflict(ValueError):
     """A source UID attempts to reuse already-published historical identity."""
 
@@ -130,6 +136,29 @@ class UniversitySnapshotStore:
         The caller must validate/download the ICS before this method.  An
         exception before ``_save`` leaves the previous snapshot intact.
         """
+        result, identity_aliases = self._reconcile(
+            verified_events, attendance_service, required_horizon, protected_personal_ids,
+            identity_namespace, published_personal_ids, moved_lab_origins, loaded_state,
+        )
+        self._save(result.source_events, result.personal_events, identity_namespace=identity_namespace,
+                   identity_aliases=identity_aliases)
+        return result
+
+    def prepare_reconciliation(self, events, attendance_service, *, identity_namespace, **options):
+        """Compute and encode a candidate in memory. The caller must verify it before saving."""
+        result, identity_aliases = self._reconcile(events, attendance_service,
+                                                    identity_namespace=identity_namespace, **options)
+        payload = self._encode(result.source_events, result.personal_events, identity_namespace, identity_aliases)
+        return PreparedUniversityReconciliation(result, payload)
+
+    def save_reconciliation(self, candidate: PreparedUniversityReconciliation):
+        self._write(candidate.payload)
+        return candidate.result
+
+    def _reconcile(
+        self, verified_events, attendance_service, required_horizon=None, protected_personal_ids=(),
+        identity_namespace=None, published_personal_ids=(), moved_lab_origins=None, loaded_state=None,
+    ):
         new_events = list(verified_events)
         if not new_events:
             raise ValueError("A verified university snapshot must contain events")
@@ -315,8 +344,6 @@ class UniversitySnapshotStore:
 
         changed = self._snapshot_payload(old_events) != self._snapshot_payload(new_events)
         personal_events.extend(preserved)
-        self._save(new_events, personal_events, identity_namespace=identity_namespace,
-                   identity_aliases=identity_aliases)
         review_events = [
             event for event in personal_events
             if event.state in {
@@ -331,7 +358,7 @@ class UniversitySnapshotStore:
             review_events=review_events,
             created_count=len(created),
             affected_count=len(outcome["affected"]) + restored_count,
-        )
+        ), identity_aliases
 
     def accept_replacement(
         self, personal_event_id: str, candidate_uid: str,
@@ -503,9 +530,11 @@ class UniversitySnapshotStore:
         *, identity_namespace: str | None = None,
         identity_aliases: dict[str, dict[str, dict[str, str]]] | None = None,
     ) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         if identity_aliases is None:
             identity_aliases = self._load().get('identity_aliases', {}) if self.path.exists() else {}
+        self._write(self._encode(source_events, personal_events, identity_namespace, identity_aliases))
+
+    def _encode(self, source_events, personal_events, identity_namespace, identity_aliases):
         payload = {
             "version": self.VERSION,
             "source_events": [self._source_to_dict(event) for event in source_events],
@@ -513,13 +542,17 @@ class UniversitySnapshotStore:
             "identity_namespace": identity_namespace,
             "identity_aliases": identity_aliases,
         }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def _write(self, payload: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
         try:
             with NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self.path.parent, delete=False,
                 prefix=f".{self.path.name}.", suffix=".tmp",
             ) as output:
-                output.write(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+                output.write(payload)
                 temporary = Path(output.name)
             os.replace(temporary, self.path)
         finally:

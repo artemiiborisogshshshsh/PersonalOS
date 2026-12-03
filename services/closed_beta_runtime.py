@@ -24,7 +24,7 @@ from icalendar import Calendar as ICalendar
 
 from models import EventType, PersonalAttendanceRule, PersonalEventState, UniversityEvent, UniversityEventStatus
 from scripts.parse_ics import parse_ics_events
-from services.preview_timing import logger as preview_logger, preview_stage, record_google_read
+from services.preview_timing import logger as preview_logger, preview_stage, record_google_read, record_stage
 from services.adaptive_preparation_service import (
     AdaptivePreparationService, DraftCalendarProjector, PreparationPlacementCache,
 )
@@ -86,6 +86,26 @@ _SAFE_DIAGNOSTIC_EXCEPTION_CLASSES = frozenset({
     'AttributeError', 'CalendarNotConnected', 'KeyError', 'OSError', 'RuntimeError', 'TimeoutError',
     'TypeError', 'ValueError', 'UniversityScheduleFetchError',
 })
+
+
+def _file_revisions(paths):
+    revisions = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            revisions.append(None)
+        except OSError:
+            return None
+        else:
+            revisions.append((stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return revisions
+
+
+def _planning_source_rows(events, zone):
+    def local(value):
+        return value.astimezone(zone) if value.tzinfo else value.replace(tzinfo=zone)
+    return [replace(event, dtstart=local(event.dtstart), dtend=local(event.dtend)) for event in events]
 
 
 def _safe_diagnostic_exception_class(error):
@@ -1417,23 +1437,12 @@ class ClosedBetaApplication:
         self.verified_tpu_moves = verified_moves
         return settings, now, events, signature, busy
 
-    def _reconcile_plan_inputs(self, settings, zone, now, allow_source_review, allow_replacement_review,
-                               tpu_prefetch=None):
-        state = self.source.state_store.load(self.account.id)
-        source = state.sources[state.active_source_id]
-        prefetched_read = tpu_prefetch[1] if tpu_prefetch is not None and tpu_prefetch[0] == source else None
-        with preview_stage('source_fetch'), use_prefetched_tpu_read(prefetched_read):
-            raw = self._source_events(source)
-        def local(value):
-            return value.astimezone(zone) if value.tzinfo else value.replace(tzinfo=zone)
-        raw = [replace(event, dtstart=local(event.dtstart), dtend=local(event.dtend)) for event in raw]
-        snapshot = self.snapshot._load()
-        if not snapshot['source_events']:
-            self.handler.initialize_attendance_defaults(raw)
-        prefs = AttendancePreferenceStore.load(self.directory / 'attendance_preferences.json')
-        operations = list(self.operations.load_all().values()) if self.updates else []
+    def _reconcile_source_snapshot(self, raw, snapshot, prefs, operations, now, horizon_end, namespace,
+                                   *, prepare=False):
+        zone = now.tzinfo
         historical = set()
         verified_moves = {}
+        started_moves = {} if prepare else self.started_tpu_moves
         moved_lab_origins = {}
         if len(operations) == 1:
             base = operations[0].published_plan
@@ -1444,15 +1453,13 @@ class ClosedBetaApplication:
                               if item.get('row', {}).get('kind') == 'class')
             saved_events = {event.id: event for event in snapshot['personal_events']}
             saved_sources = {event.uid: event for event in snapshot['source_events']}
-            source_namespace = (tpu_group_identity_namespace(source.location)
-                                if source.kind == 'tpu_group_page' else None)
             observations = raw
-            same_tpu_source = source_namespace and snapshot['identity_namespace'] in {None, source_namespace}
+            same_tpu_source = namespace and snapshot['identity_namespace'] in {None, namespace}
             if same_tpu_source:
                 observations = [replace(event) for event in raw]
                 try:
                     self.snapshot._apply_durable_identity_aliases(
-                        source_namespace, observations, snapshot['identity_aliases'])
+                        namespace, observations, snapshot['identity_aliases'])
                 except ProtectedHistoryConflict as error:
                     raise PlanConflict(str(error)) from error
             for uid in sorted(historical):
@@ -1480,7 +1487,7 @@ class ClosedBetaApplication:
                                 raise PlanConflict('ТПУ вернул несколько записей для сохранённого занятия.')
                             raw[index] = replace(raw[index], uid=saved.university_event_uid)
                             observations[index] = replace(started, uid=saved.university_event_uid)
-                        self.started_tpu_moves[uid] = (started.dtstart, started.dtend)
+                        started_moves[uid] = (started.dtstart, started.dtend)
                         continue
                 if (same_tpu_source and uid in base['rows']
                         and not archived and decision is None and saved is not None
@@ -1495,9 +1502,9 @@ class ClosedBetaApplication:
                             and not any(record.get('row', {}).get('data', {}).get('system_source_event_id') == future.uid
                                         for record in recovery_history.values())):
                         if future.dtstart <= now:
-                            self.started_tpu_moves[uid] = (future.dtstart, future.dtend)
+                            started_moves[uid] = (future.dtstart, future.dtend)
                             continue
-                        if future.dtstart < settings.profile.planning_horizon_end(now):
+                        if future.dtstart < horizon_end:
                             original = datetime.fromisoformat(data['dtstart']).astimezone(zone)
                             original_end = datetime.fromisoformat(data['dtend']).astimezone(zone)
                             origin_uid, slot = data['system_source_event_id'], f'{original.weekday()}:{original:%H:%M}'
@@ -1593,19 +1600,78 @@ class ClosedBetaApplication:
                 if data.get('system_source_event_id'):
                     published_source_ids.add(data['system_source_event_id'])
         prior_personal_ids = {event.id for event in snapshot['personal_events']}
+        reconcile = self.snapshot.prepare_reconciliation if prepare else self.snapshot.reconcile
         try:
-            result = self.snapshot.reconcile(raw, AttendanceRuleService(PersonalAttendanceRule(
+            result = reconcile(raw, AttendanceRuleService(PersonalAttendanceRule(
                 id='pilot-attendance', description='Pilot attendance',
                 metadata={'attendance_preferences': prefs.as_rule_metadata()},
-            )), required_horizon=(now, settings.profile.planning_horizon_end(now)),
+            )), required_horizon=(now, horizon_end),
                 protected_personal_ids=historical,
                 published_personal_ids=published_ids,
                 moved_lab_origins=moved_lab_origins,
                 loaded_state=snapshot,
-                identity_namespace=(tpu_group_identity_namespace(source.location)
-                                   if source.kind == 'tpu_group_page' else None))
+                identity_namespace=namespace)
         except ProtectedHistoryConflict as error:
             raise PlanConflict(str(error)) from error
+        return result, historical, verified_moves, started_moves, published_ids, published_source_ids, prior_personal_ids
+
+    def _reconcile_plan_inputs(self, settings, zone, now, allow_source_review, allow_replacement_review,
+                               tpu_prefetch=None):
+        state = self.source.state_store.load(self.account.id)
+        source = state.sources[state.active_source_id]
+        prefetched_read = tpu_prefetch[1] if tpu_prefetch is not None and tpu_prefetch[0] == source else None
+        prefs_path = self.directory / 'attendance_preferences.json'
+        candidate = None
+        if source.kind == 'tpu_group_page' and prefetched_read is not None and prefetched_read.is_pending():
+            try:
+                with preview_stage('speculative_snapshot'):
+                    # The foreground handler holds the user's mutation lock.
+                    # A revision change still forces the ordinary post-fetch reads.
+                    paths = (self.snapshot.path, prefs_path, self.operations.path)
+                    revisions = _file_revisions(paths)
+                    namespace = tpu_group_identity_namespace(source.location)
+                    snapshot = self.snapshot._load() if revisions is not None else None
+                    if (snapshot and snapshot['source_events'] and snapshot['identity_namespace'] == namespace
+                            and prefetched_read.is_pending()):
+                        previous = _planning_source_rows(snapshot['source_events'], zone)
+                        aliases = snapshot['identity_aliases'].get(namespace, {})
+                        incoming_uids = {record['legacy_uid']: uid for uid, record in aliases.items()}
+                        for event in previous:
+                            event.uid = incoming_uids.get(event.uid, event.uid)
+                        expected = [self.snapshot._source_to_dict(event) for event in previous]
+                        prefs = AttendancePreferenceStore.load(prefs_path)
+                        operations = list(self.operations.load_all().values()) if self.updates else []
+                        projection = self._reconcile_source_snapshot(previous, snapshot, prefs, operations, now,
+                            settings.profile.planning_horizon_end(now), namespace, prepare=True)
+                        projected = projection[0].result
+                        # The authoritative observation timestamps history
+                        # records after the fresh export is available.
+                        if not (projected.changed or projected.affected_count or projected.created_count):
+                            candidate = expected, previous, prefs, operations, projection
+            except Exception as error:
+                _logger.debug('Tentative snapshot reconciliation skipped (%s).',
+                              _safe_diagnostic_exception_class(error))
+        with preview_stage('source_fetch'), use_prefetched_tpu_read(prefetched_read):
+            raw = self._source_events(source)
+        raw = _planning_source_rows(raw, zone)
+        if (candidate is not None and candidate[0] == [self.snapshot._source_to_dict(event) for event in raw]
+                and revisions == _file_revisions(paths)):
+            _, raw, prefs, operations, projection = candidate
+            prepared, *context = projection
+            with preview_stage('snapshot_reconcile'):
+                result = self.snapshot.save_reconciliation(prepared)
+            record_stage('speculative_snapshot_hit', 0)
+        else:
+            snapshot = self.snapshot._load()
+            if not snapshot['source_events']:
+                self.handler.initialize_attendance_defaults(raw)
+            prefs = AttendancePreferenceStore.load(prefs_path)
+            operations = list(self.operations.load_all().values()) if self.updates else []
+            namespace = tpu_group_identity_namespace(source.location) if source.kind == 'tpu_group_page' else None
+            result, *context = self._reconcile_source_snapshot(raw, snapshot, prefs, operations, now,
+                settings.profile.planning_horizon_end(now), namespace)
+        historical, verified_moves, started_moves, published_ids, published_source_ids, prior_personal_ids = context
+        self.started_tpu_moves = started_moves
         # Extend onboarding defaults only after source reconciliation has
         # separated ordinary additions from ambiguous replacement candidates.
         safe_new_uids = {event.university_event_uid for event in result.personal_events

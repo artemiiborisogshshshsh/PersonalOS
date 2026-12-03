@@ -24,7 +24,7 @@ from icalendar import Calendar as ICalendar
 
 from models import EventType, PersonalAttendanceRule, PersonalEventState, UniversityEvent, UniversityEventStatus
 from scripts.parse_ics import parse_ics_events
-from services.preview_timing import logger as preview_logger, preview_stage
+from services.preview_timing import logger as preview_logger, preview_stage, record_google_read
 from services.adaptive_preparation_service import (
     AdaptivePreparationService, DraftCalendarProjector, PreparationPlacementCache,
 )
@@ -35,6 +35,7 @@ from services.calendar.projection_state import CalendarProjectionState
 from services.calendar_availability_service import CalendarAvailabilityService, calendars_with_binding
 from services.draft_operation_store import DraftOperationStore
 from services.onboarding_service import OnboardingStep, OnboardingStore, TelegramOnboardingService
+from services.preview_calendar_hints import CalendarPreviewHints
 from services.product_state import UserProductStateStore
 from services.published_plan_updates import PlanConflict, PublishedPlanUpdates, decode, digest, unplaced_preparation_lines
 from services.class_calendar_recovery import inspect_recovery, apply_recovery, journal_path as class_recovery_path, saved_row
@@ -296,6 +297,7 @@ class ClosedBetaApplication:
         self.now = now or (lambda: datetime.now(ZoneInfo(self.profile.load().profile.timezone)))
         self.pending = None
         self._last_calendar_list = None
+        self._preview_calendar_hints = CalendarPreviewHints(self.directory / 'google_calendar_preview_hints.json')
         self._initial_preparation_placement = PreparationPlacementCache()
         self._schedule_delivery_check_after = None
         self.image_pending = None
@@ -1820,6 +1822,7 @@ class ClosedBetaApplication:
         first_availability_pages = None
         tpu_prefetch = None
         candidate_placement = None
+        hint_scope = None
         relaxed = bool(operation and operation.published_plan.get('replacement_needs_publication'))
         try:
             if bound_id:
@@ -1837,11 +1840,25 @@ class ClosedBetaApplication:
                         tpu_prefetch = self._prefetch_active_tpu_export()
                     with (tpu_prefetch[1].during_lookup() if tpu_prefetch is not None else nullcontext()):
                         if batch_availability:
+                            if (not background and operation.status == 'confirmed'
+                                    and not operation.projection_pending and not operation.pending_calendar_writes
+                                    and not class_recovery_path(self).exists()):
+                                scope = getattr(type(self.adapter), 'preview_calendar_hint_scope', None)
+                                if callable(scope):
+                                    hint_scope = scope(self.adapter, self.account.id)
                             hints = [item['id'] for item in self._last_calendar_list or () if item.get('id')]
+                            hint_source = 'memory' if hints else 'none'
+                            if self._last_calendar_list is None and hint_scope is not None:
+                                hints = self._preview_calendar_hints.load(hint_scope, now)
+                                if hints:
+                                    hint_source = 'saved'
+                            record_google_read('discovery', **{f'hints_{hint_source}': 1})
                             options = {}
                             if bound_id in hints:
                                 # An unlisted binding still needs its authoritative separate probe.
                                 hints = [bound_id, *(identifier for identifier in hints if identifier != bound_id)]
+                            if hint_source == 'saved':
+                                options['saved_hints'] = True
                             if (relaxed and operation.published_plan.get('rows') == {}
                                     and callable(getattr(type(self.adapter), 'calendar_is_empty_for_preview', None))):
                                 options['replacement_id'] = bound_id
@@ -1917,6 +1934,9 @@ class ClosedBetaApplication:
             if background and not self._calendar_disconnected():
                 raise
             return self.reply('Сначала подключи Google Calendar: открой /connect_google и подтверди доступ.')
+        if hint_scope is not None:
+            self._preview_calendar_hints.remember(self.adapter.preview_calendar_hint_scope(self.account.id),
+                                                  listed, bound_id, now)
         existing = list(self.operations.load_all().values())
         if len(existing) > 1:
             return self.reply('Нужна проверка сохранённых операций оператором. Записи остановлены.')

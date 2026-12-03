@@ -255,4 +255,4 @@ def test_preview_tpu_timing_reports_compact_stage_counts_and_preserves_google_me
     assert 'Personal information' not in miss
     detail, = [line for line in caplog.messages if line.startswith('Preview detail')]
     assert 'dispatch_access_ms=130' in detail and len(detail.encode()) <= 512
-    assert 'Preview Google discovery mode=fused visible=2 reused=0' in caplog.messages
+    assert 'Preview Google discovery mode=fused visible=2 reused=0 hints=none' in caplog.messages

@@ -7,6 +7,7 @@ import os
 import json
 import datetime
 import math
+from hashlib import sha256
 from time import monotonic
 from typing import List, Dict, Any, Optional
 from google.auth.transport.requests import AuthorizedSession, Request
@@ -290,6 +291,20 @@ class GoogleCalendarAdapter(CalendarAdapter):
         return build('calendar', 'v3', http=http,
                      requestBuilder=CalendarReadRequest)
 
+    def preview_calendar_hint_scope(self, owner):
+        """Bind saved request hints to this owner's initialized OAuth grant."""
+        if (not self.is_initialized or getattr(self.prefetch_preview_availability, '__func__', None)
+                is not GoogleCalendarAdapter.prefetch_preview_availability):
+            return None
+        http = getattr(self.service, '_http', None)
+        credentials = getattr(http, 'credentials', None)
+        if (not isinstance(http, google_auth_httplib2.AuthorizedHttp)
+                or not isinstance(credentials, Credentials)
+                or not credentials.client_id or not credentials.refresh_token):
+            return None
+        scope = ('calendar-preview-hints-v1', owner, credentials.client_id, credentials.refresh_token)
+        return sha256(json.dumps(scope, separators=(',', ':')).encode()).hexdigest()
+
     def _get_or_create_calendar(self, calendar_summary: str) -> str:
         """
         Get existing calendar by summary or create a new one.
@@ -368,7 +383,8 @@ class GoogleCalendarAdapter(CalendarAdapter):
             return self.PREVIEW_COLLECTION_PREFETCH_LIMIT
         return 0
 
-    def prefetch_preview_availability(self, calendar_hints, start, end, *, replacement_id=None, collection_id=None):
+    def prefetch_preview_availability(self, calendar_hints, start, end, *, replacement_id=None, collection_id=None,
+                                      saved_hints=False):
         """Read the calendar list, fusing event pages only for previously listed IDs."""
         if self.service is None:
             raise RuntimeError('Adapter not initialized')
@@ -392,11 +408,18 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 entries, 'calendar_availability_prefetch_http_batch', defer_errors=True)
         except Exception as error:
             status = getattr(getattr(error, 'resp', None), 'status', None)
+            if saved_hints and (isinstance(error, KeyError) or status in {401, 403}):
+                # The SDK can raise before delivering the CalendarList member
+                # if a hinted member is missing or the envelope is rejected.
+                # A direct CalendarList verifies any real authorization failure.
+                return self._list_preview_calendars(replacement_id, collection_id)
             unsupported_batch = status in {400, 404, 405, 413, 415, 501}
             if not transient_error(error) and (
                     status in {401, 403} or not (isinstance(error, BatchError) or unsupported_batch)):
                 raise
             return self._list_preview_calendars(replacement_id, None)
+        if saved_hints and None not in observed:
+            return self._list_preview_calendars(replacement_id, collection_id)
         first_page, error = observed[None]
         if error is not None:
             if transient_error(error):
@@ -409,7 +432,7 @@ class GoogleCalendarAdapter(CalendarAdapter):
             if not calendar_id or calendar_id not in observed:
                 continue
             page, error = observed[calendar_id]
-            if error is not None and transient_error(error):
+            if error is not None and (saved_hints or transient_error(error)):
                 continue
             # Batch members may run in either order. If the role changed
             # between the event read and the list, read the events again.

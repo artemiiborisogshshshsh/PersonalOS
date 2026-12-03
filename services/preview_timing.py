@@ -99,9 +99,10 @@ def measure_preview(update):
                         counts.get('tpu_http_get', 0), counts.get('tpu_http_post', 0))
         for phase, values in sorted(google_reads.items()):
             if phase == 'discovery':
-                logger.info('Preview Google discovery mode=%s visible=%d reused=%d',
+                hint_source = next((name for name in ('saved', 'memory', 'none') if values.get(f'hints_{name}')), 'none')
+                logger.info('Preview Google discovery mode=%s visible=%d reused=%d hints=%s',
                             'fused' if values.get('fused') else 'list', values.get('visible', 0),
-                            values.get('reused', 0))
+                            values.get('reused', 0), hint_source)
                 continue
             # Members count requests handed to the SDK, including application retries.
             # HTTP attempts also see separate calls made by the SDK/auth transport.

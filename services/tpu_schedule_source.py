@@ -9,6 +9,7 @@ feed only in memory immediately before downloading it.
 
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
@@ -26,12 +27,14 @@ from hashlib import sha256
 import json
 import logging
 import socket
+import ssl
 import time
 from zoneinfo import ZoneInfo
 
 import requests
 from icalendar import Calendar
 from urllib3.exceptions import ReadTimeoutError
+from urllib3.util import create_urllib3_context
 
 from services.preview_timing import preview_stage, record_stage
 from services.university_schedule_source import (
@@ -154,6 +157,83 @@ def _diagnostic_stage(stage, export):
             ) else 'validation')
         _warn_fetch_failure(stage, export, started, error)
         raise
+
+
+_tpu_contexts = deque()
+_tpu_origin = f'https://{TPU_HOST}/'
+_trust_file = Path(requests.adapters.DEFAULT_CA_BUNDLE_PATH)
+
+
+def _trust_version():
+    try:
+        info = _trust_file.stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def prepare_tpu_https():
+    """Load Requests' own public trust bundle locally before polling."""
+    if _tpu_contexts:
+        return
+    try:
+        stamp = _trust_version()
+        if stamp is None:
+            return
+        contexts = []
+        for _ in range(2 * _MAX_PAIRS):
+            context = create_urllib3_context()
+            context.load_verify_locations(cafile=str(_trust_file))
+            if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+                return
+            contexts.append((context, stamp))
+        if stamp == _trust_version():
+            _tpu_contexts.extend(contexts)
+    except (OSError, ValueError):
+        logger.info('Using standard TPU HTTPS setup.')
+
+
+class _TpuHttpsAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, fallback, context, stamp):
+        self.fallback = fallback
+        self.context = context
+        self.stamp = stamp
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=self.context, **kwargs)
+
+    def send(self, request, **kwargs):
+        if not kwargs.get('verify', True):
+            raise requests.exceptions.SSLError('TPU requires certificate verification')
+        if (kwargs.get('verify', True) is not True or kwargs.get('cert') is not None or kwargs.get('proxies')
+                or not request.url.startswith(_tpu_origin) or self.stamp != _trust_version()):
+            return self.fallback.send(request, **kwargs)
+        return super().send(request, **kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        super().cert_verify(conn, url, verify, cert)
+        # Requests normally instructs urllib3 to parse this same bundle again.
+        if (conn.cert_reqs == 'CERT_REQUIRED' and conn.ca_certs == str(_trust_file)
+                and getattr(conn, 'conn_kw', {}).get('ssl_context') is self.context):
+            conn.ca_certs = None
+
+
+@contextmanager
+def _week_session():
+    # Borrow only a TLS context. Sessions, sockets and cookies remain per week.
+    try:
+        prepared = _tpu_contexts.pop()
+    except IndexError:
+        prepared = None
+    try:
+        with _TpuSession() as session:
+            if prepared is not None:
+                session.mount(_tpu_origin, _TpuHttpsAdapter(session.get_adapter(_tpu_origin), *prepared))
+            yield session
+    finally:
+        if prepared is not None:
+            _tpu_contexts.append(prepared)
 
 
 class _TpuSession(requests.Session):
@@ -544,7 +624,7 @@ def _download_tpu_calendar(ical_url, label, timeout_seconds, client, *, allow_em
 
 
 def _fetch_export_week(page, label, timeout_seconds, session=None):
-    with (nullcontext(session) if session is not None else _TpuSession()) as client:
+    with (nullcontext(session) if session is not None else _week_session()) as client:
         ical_url = discover_tpu_ical_url(page, timeout_seconds, client, 2, label)
         return _download_tpu_calendar(ical_url, label, timeout_seconds, client, allow_empty=True)
 

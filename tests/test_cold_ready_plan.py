@@ -31,6 +31,9 @@ def classes(count):
 
 @pytest.fixture
 def prepared_users(tmp_path, monkeypatch):
+    # process_update sends progress synchronously, including on a restarted bot.
+    # Keep both users and every bot instance in this fixture offline.
+    monkeypatch.setattr(InvitedBot, 'send_message', Mock())
     bot, calendars, content = setup(tmp_path)
     for chat_id in calendars:
         bot.invites.set_access(chat_id, True)
@@ -129,6 +132,7 @@ def test_cold_preview_after_restart_uses_only_exact_placement_from_verified_inpu
             release_tpu.set()
         ready = planned.result(timeout=5)
 
+    restarted.send_message.assert_called_once_with('101', restarted.PREVIEW_ACK)
     assert observations == [True] + [False] * (placements - 1)
     assert not calendar.writes
     export.assert_called_once()

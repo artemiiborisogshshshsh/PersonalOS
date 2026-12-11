@@ -117,6 +117,7 @@ class InvitedBot(TelegramScheduleBot):
         self._bot_username = None
         self._identity_loaded = False
         self._identity_lock = threading.Lock()
+        self._preview_adapter = None
         self.adapter_factory = adapter_factory
         self.application_factory = application_factory or _invited_application
         self.google_oauth = google_oauth
@@ -132,8 +133,26 @@ class InvitedBot(TelegramScheduleBot):
         """Drop the cached Calendar client after OAuth saves a token under the account lock."""
         self.applications.pop(str(chat_id), None)
 
+    @contextmanager
+    def _preview_session(self):
+        # Only the HTTPS pool belongs to the bot. Each update owns its own
+        # cookies, headers and request state, including the progress send.
+        with requests.Session() as session:
+            prefix = self.base_url + '/'
+            if self._preview_adapter is not None:
+                session.mount(prefix, self._preview_adapter)
+            try:
+                yield session
+            finally:
+                # Session.close() must not close another worker's connection.
+                session.adapters.pop(prefix, None)
+
     def _fetch_bot_identity(self):
-        response = requests.get(self.base_url + '/getMe', timeout=5)
+        if self._preview_adapter is None:
+            response = requests.get(self.base_url + '/getMe', timeout=5)
+        else:
+            with self._preview_session() as session:
+                response = session.get(self.base_url + '/getMe', timeout=5)
         response.raise_for_status()
         payload = response.json()
         return payload.get('result') if payload.get('ok') else None
@@ -228,7 +247,7 @@ class InvitedBot(TelegramScheduleBot):
         return True
 
     def _start_preview_ack(self, progress, delivery, chat_id, accepted_at, route):
-        session = delivery.enter_context(requests.Session())
+        session = delivery.enter_context(self._preview_session())
         delivered = False
 
         def send():
@@ -477,6 +496,17 @@ class InvitedBot(TelegramScheduleBot):
             self._maintenance_stop.wait(30)
 
     def run_forever(self, *, workers=4, max_pending=64):
+        # Reuse the startup getMe connection for previews. Long polling keeps
+        # its separate transport. Never retry a possibly delivered POST.
+        adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=workers, max_retries=0)
+        try:
+            self._preview_adapter = adapter
+            self._run_polling(workers=workers, max_pending=max_pending)
+        finally:
+            self._preview_adapter = None
+            adapter.close()
+
+    def _run_polling(self, *, workers, max_pending):
         if self._bot_identity_provider is None:
             self._bot_identity_provider = self._fetch_bot_identity
         self.bot_username()

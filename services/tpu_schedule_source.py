@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from copy import copy, deepcopy
 from datetime import date, datetime, time, timedelta, timezone
+from enum import Enum
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -52,6 +53,30 @@ logger = logging.getLogger(__name__)
 _MAX_PAIRS = 2
 _export_pairs = BoundedSemaphore(_MAX_PAIRS)
 _week_downloads = ThreadPoolExecutor(max_workers=2 * _MAX_PAIRS, thread_name_prefix='tpu-week')
+
+
+class _TpuMergeFailure(Enum):
+    DUPLICATE_IDENTITY = (
+        'duplicate_identity', 'TPU export contains duplicate event identities',
+    )
+    CONFLICTING_EVENT_VERSION = (
+        'conflicting_event_version', 'TPU exports contain conflicting versions of the same event',
+    )
+    DUPLICATE_SEMANTIC_EVENT = (
+        'duplicate_semantic_event', 'TPU export contains indistinguishable schedule events',
+    )
+    CONFLICTING_TIMEZONE = (
+        'conflicting_timezone', 'TPU exports contain conflicting time zones',
+    )
+    NORMALIZED_UID_COLLISION = (
+        'normalized_uid_collision', 'TPU export contains indistinguishable schedule events',
+    )
+
+    def as_error(self) -> UniversityScheduleFetchError:
+        # User-facing translation also depends on the exact exception type.
+        error = UniversityScheduleFetchError(self.value[1])
+        error._tpu_merge_failure = self
+        return error
 
 
 def _error_chain(error):
@@ -105,10 +130,14 @@ def _http_status(error):
 
 def _warn_fetch_failure(stage, export, started, error):
     status = _http_status(error)
+    merge_failure = getattr(error, '_tpu_merge_failure', None)
+    detail = ''
+    if stage == 'parse_merge' and isinstance(merge_failure, _TpuMergeFailure):
+        detail = f' merge_reason={merge_failure.value[0]}'
     logger.warning(
-        'TPU fetch failed stage=%s export=%s elapsed_ms=%d error=%s http_status=%s',
+        'TPU fetch failed stage=%s export=%s elapsed_ms=%d error=%s http_status=%s%s',
         stage, export, max(0, int((time.perf_counter() - started) * 1000)),
-        _safe_error_label(error), status if status is not None else 'none',
+        _safe_error_label(error), status if status is not None else 'none', detail,
     )
 
 
@@ -427,23 +456,17 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar], *, own_components=False)
                 recurrence_id = component.decoded('RECURRENCE-ID', None)
                 identity = (str(component['UID']), recurrence_id)
                 if identity in identities_seen_in_calendar:
-                    raise UniversityScheduleFetchError(
-                        'TPU export contains duplicate event identities'
-                    )
+                    raise _TpuMergeFailure.DUPLICATE_IDENTITY.as_error()
                 identities_seen_in_calendar.add(identity)
                 if identity in events:
                     if _tpu_event_version(events[identity]) != _tpu_event_version(component):
-                        raise UniversityScheduleFetchError(
-                            'TPU exports contain conflicting versions of the same event'
-                        )
+                        raise _TpuMergeFailure.CONFLICTING_EVENT_VERSION.as_error()
                     continue
                 semantic_key = _tpu_semantic_properties(
                     component, include_status_sequence=True,
                 )
                 if semantic_key in semantic_seen_in_calendar:
-                    raise UniversityScheduleFetchError(
-                        'TPU export contains indistinguishable schedule events'
-                    )
+                    raise _TpuMergeFailure.DUPLICATE_SEMANTIC_EVENT.as_error()
                 semantic_seen_in_calendar.add(semantic_key)
                 events[identity] = component
                 if semantic_key in semantic_events:
@@ -454,7 +477,7 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar], *, own_components=False)
                 if component.name == 'VTIMEZONE':
                     identity = str(component.get('TZID', ''))
                     if identity in timezones and timezones[identity] != encoded:
-                        raise UniversityScheduleFetchError('TPU exports contain conflicting time zones')
+                        raise _TpuMergeFailure.CONFLICTING_TIMEZONE.as_error()
                     timezones[identity] = encoded
                 if encoded in other_components:
                     continue
@@ -508,9 +531,7 @@ def _normalize_tpu_event_uids(calendar: Calendar, identity_namespace: str) -> No
                               ensure_ascii=False, separators=(',', ':'))
         stable_uid = 'tpu-' + sha256(identity.encode('utf-8')).hexdigest() + '@personalos.invalid'
         if stable_uid in seen:
-            raise UniversityScheduleFetchError(
-                'TPU export contains indistinguishable schedule events'
-            )
+            raise _TpuMergeFailure.NORMALIZED_UID_COLLISION.as_error()
         seen.add(stable_uid)
         component['UID'] = stable_uid
 

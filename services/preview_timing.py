@@ -72,13 +72,14 @@ def measure_preview(update):
         if 'source_inputs' in timings:
             logger.info('Preview detail command=%s ack_ms=%d dispatch_ms=%d dispatch_access_ms=%d '
                         'source_local_ms=%d snapshot_ms=%d snapshot_prepared_ms=%d snapshot_accepted=%d '
-                        'lessons_ms=%d google_wait_ms=%d '
+                        'snapshot_write_skipped=%d lessons_ms=%d google_wait_ms=%d '
                         'bound_lookup_ms=%d google_prefetch_ms=%d '
                         'tpu_prefetch_overlap_ms=%d tpu_prefetch_wait_ms=%d card_ms=%d preview_total_ms=%d',
                         command, ms('ack'), round(1000 * elapsed) - ms('preview_total') - ms('ack'),
                         ms('dispatch_access'), ms('source_inputs') - ms('source_fetch') - ms('speculative_snapshot'),
                         ms('snapshot_reconcile'), ms('speculative_snapshot'), counts.get('speculative_snapshot_hit', 0),
-                        ms('lesson_reconcile'), ms('availability_wait'), ms('bound_lookup'),
+                        counts.get('snapshot_write_skipped', 0), ms('lesson_reconcile'),
+                        ms('availability_wait'), ms('bound_lookup'),
                         ms('calendar_availability_prefetch_http_batch'), ms('tpu_prefetch_overlap'),
                         ms('tpu_prefetch_wait'), ms('plan_render'), ms('preview_total'))
         logger.info('Preview timing command=%s telegram_to_handler_ms=%s handler_ms=%d tpu_cache=%s %s',

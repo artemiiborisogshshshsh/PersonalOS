@@ -304,7 +304,7 @@ class ClosedBetaApplication:
         accounts = registry.accounts()
         if any(account.telegram_chat_id != self.chat_id for account in accounts):
             raise ValueError('Pilot directory belongs to another account')
-        self.account = registry.get_or_create(self.chat_id)
+        self.account = accounts[0] if accounts else registry.get_or_create(self.chat_id)
         self.directory = UserStatePaths(self.root).directory(self.account.id)
         self.profile = UserPlanningProfileStore(self.directory / 'planning_profile.json')
         self.source = source_factory(UserProductStateStore(self.directory / 'product_state.json'))
@@ -2003,9 +2003,8 @@ class ClosedBetaApplication:
             if background and not self._calendar_disconnected():
                 raise
             return self.reply('Сначала подключи Google Calendar: открой /connect_google и подтверди доступ.')
-        if hint_scope is not None:
-            self._preview_calendar_hints.remember(self.adapter.preview_calendar_hint_scope(self.account.id),
-                                                  listed, bound_id, now)
+        if hint_scope is not None and self.adapter.preview_calendar_hint_scope(self.account.id) == hint_scope:
+            self._preview_calendar_hints.remember(hint_scope, listed, bound_id, now)
         existing = list(self.operations.load_all().values())
         if len(existing) > 1:
             return self.reply('Нужна проверка сохранённых операций оператором. Записи остановлены.')

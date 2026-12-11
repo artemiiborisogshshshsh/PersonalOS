@@ -10,7 +10,10 @@ class CalendarPreviewHints:
     MAX_IDS = 9  # The Calendar adapter reserves one batch member for CalendarList.
     MAX_ID_LENGTH = 1024
     MAX_FILE_BYTES = 64 * 1024
-    MAX_AGE_SECONDS = 24 * 60 * 60
+    # Allow a missed weekly visit. Only the request targets survive a restart.
+    # CalendarList, roles and events must still be read from Google every time.
+    RENEW_AFTER_SECONDS = 24 * 60 * 60
+    MAX_AGE_SECONDS = 14 * RENEW_AFTER_SECONDS
 
     def __init__(self, path):
         self.path = path
@@ -59,9 +62,13 @@ class CalendarPreviewHints:
         if bound_id in ids:
             ids = dict.fromkeys((bound_id, *ids))
         selected = list(ids)[:self.MAX_IDS]
+        observed_at = int(now.timestamp())
         if tuple(selected) == self.load(scope, now):
-            return
-        value = {'scope': scope, 'ids': selected, 'observed_at': int(now.timestamp())}
+            # An unchanged list still has a new observation after a successful
+            # preview. Avoid rewriting the file on closely spaced requests.
+            if not selected or observed_at - self._stored['observed_at'] < self.RENEW_AFTER_SECONDS:
+                return
+        value = {'scope': scope, 'ids': selected, 'observed_at': observed_at}
         staged = None
         try:
             # Cache loss after a failed write or abrupt stop just falls back to

@@ -81,6 +81,7 @@ class TelegramAccessFlow:
         if has_free_telegram_access(self.app.account.telegram_chat_id):
             status = {**status, 'free_access': True, 'access_allowed': True, 'access_expires_at': None}
         state = self._state()
+        original = state.copy()
         previous = state.get('observed_expires_at')
         expiry = status.get('access_expires_at')
         expired = bool(status.get('access_expires_at') and not status['access_allowed'])
@@ -95,7 +96,7 @@ class TelegramAccessFlow:
                 self.app.image_editing = False
         if expiry != previous:
             state['observed_expires_at'] = expiry
-        if state != self._state():
+        if state != original:
             self._save(state)
         return status
 

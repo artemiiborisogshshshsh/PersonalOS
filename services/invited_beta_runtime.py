@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import threading
 import time
 from uuid import uuid4
@@ -24,7 +25,7 @@ from services.telegram_voice_transcription import (
     DAILY_LIMIT, VoiceFailure, VoiceQuotaExhausted, groq_free_api_key, transcribe_voice, valid_voice,
 )
 from services.user_registry import UserRegistryStore
-from services.access_billing import AccessBillingStore
+from services.access_billing import AccessBillingError, AccessBillingStore
 from services.image_schedule import download_telegram_image, ImageScheduleError
 from services.telegram_natural_text_proposals import normalized_request, TEXT_PREVIEW_REQUESTS
 
@@ -35,20 +36,22 @@ timing_logger = logging.getLogger('services.preview_timing')
 
 def atomic_json(path, value):
     temporary = path.with_name('.' + path.name + '.' + uuid4().hex)
+    output = temporary.open('x')
     try:
-        with temporary.open('x') as output:
+        with output:
             os.chmod(temporary, 0o600)
             json.dump(value, output)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 class Invitations:
@@ -99,6 +102,11 @@ class Invitations:
                 on_revoke(chat)
 
 
+def _invited_application(directory, chat_id, adapter, *, access_store=None):
+    return ClosedBetaApplication(directory, chat_id, adapter, enable_plan_updates=True,
+                                 access_store=access_store)
+
+
 class InvitedBot(TelegramScheduleBot):
     def __init__(self, token, root, adapter_factory, application_factory=None, google_oauth=None,
                  *, open_registration=False, bot_identity_provider=None):
@@ -110,10 +118,10 @@ class InvitedBot(TelegramScheduleBot):
         self._identity_loaded = False
         self._identity_lock = threading.Lock()
         self.adapter_factory = adapter_factory
-        self.application_factory = application_factory or partial(ClosedBetaApplication, enable_plan_updates=True)
+        self.application_factory = application_factory or _invited_application
         self.google_oauth = google_oauth
         self.applications = {}
-        # Lazy construction preserves unknown/invitation-gated account isolation.
+        self._access_store_lock = threading.Lock()
         self.access_store = None
         self.release_delivery = None
         self.release_delivery_stopped = False
@@ -147,11 +155,35 @@ class InvitedBot(TelegramScheduleBot):
                 self._identity_loaded = True
             return self._bot_username
 
-    def _configure_access(self, app):
-        if isinstance(app, ClosedBetaApplication):
+    def _shared_access_store(self, *, setup_timeout=30):
+        with self._access_store_lock:
             if self.access_store is None:
-                self.access_store = AccessBillingStore(self.invites.root / 'access_billing.sqlite3')
-            app.configure_access(self.access_store)
+                self.access_store = AccessBillingStore(self.invites.root / 'access_billing.sqlite3',
+                                                       setup_timeout=setup_timeout)
+            return self.access_store
+
+    def _prepare_access_store(self):
+        # Open only the existing common schema. The first admitted account
+        # still provisions a new installation, and every request checks access.
+        if self.application_factory is not _invited_application:
+            return
+        try:
+            if (self.invites.root / 'access_billing.sqlite3').is_file():
+                # Do not delay polling behind a concurrent SQLite writer.
+                self._shared_access_store(setup_timeout=0)
+        except (AccessBillingError, OSError, sqlite3.Error):
+            logger.warning('Shared ledger initialization deferred until first use.')
+
+    def _create_application(self, directory, chat_id):
+        adapter = self.adapter_factory(chat_id)
+        if self.application_factory is _invited_application:
+            app = self.application_factory(directory / 'state', chat_id, adapter,
+                                           access_store=self._shared_access_store())
+        else:
+            app = self.application_factory(directory / 'state', chat_id, adapter)
+            if isinstance(app, ClosedBetaApplication):
+                app.configure_access(self._shared_access_store())
+        if isinstance(app, ClosedBetaApplication):
             app.access.bot_username_provider = self.bot_username
         return app
 
@@ -284,9 +316,7 @@ class InvitedBot(TelegramScheduleBot):
             return self.google_oauth.create_link(chat_id, access['generation'])
         cached = self.applications.get(chat_id)
         if not cached or cached[0] != access['generation']:
-            app = self.application_factory(directory / 'state', chat_id,
-                                           self.adapter_factory(chat_id))
-            self._configure_access(app)
+            app = self._create_application(directory, chat_id)
             self.applications[chat_id] = (access['generation'], app)
         app = self.applications[chat_id][1]
         callback = update.get('callback_query')
@@ -433,8 +463,7 @@ class InvitedBot(TelegramScheduleBot):
                             continue
                         cached = self.applications.get(chat_id)
                         if not cached or cached[0] != access['generation']:
-                            app = self.application_factory(directory / 'state', chat_id, self.adapter_factory(chat_id))
-                            self._configure_access(app)
+                            app = self._create_application(directory, chat_id)
                             self.applications[chat_id] = (access['generation'], app)
                         app = self.applications[chat_id][1]
                         if hasattr(app, 'background_tick'):
@@ -451,6 +480,7 @@ class InvitedBot(TelegramScheduleBot):
         if self._bot_identity_provider is None:
             self._bot_identity_provider = self._fetch_bot_identity
         self.bot_username()
+        self._prepare_access_store()
         polling = DurablePolling(self, workers=workers, max_pending=max_pending, answer_callback=self.answer_callback)
         transport = requests.Session()
         try:

@@ -9,7 +9,7 @@ feed only in memory immediately before downloading it.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
@@ -82,6 +82,35 @@ class _TpuMergeFailure(Enum):
         return error
 
 
+class _TpuConflictCategory(Enum):
+    TIMING = 'timing'
+    RECURRENCE = 'recurrence'
+    STATE = 'state'
+    TEXT = 'text'
+    OTHER = 'other'
+    MULTIPLE = 'multiple'
+    ORDER_OR_STRUCTURE = 'order_or_structure'
+
+
+_TPU_CONFLICT_PROPERTIES = {
+    'DTSTART': _TpuConflictCategory.TIMING,
+    'DTEND': _TpuConflictCategory.TIMING,
+    'DURATION': _TpuConflictCategory.TIMING,
+    'RECURRENCE-ID': _TpuConflictCategory.RECURRENCE,
+    'RRULE': _TpuConflictCategory.RECURRENCE,
+    'RDATE': _TpuConflictCategory.RECURRENCE,
+    'EXRULE': _TpuConflictCategory.RECURRENCE,
+    'EXDATE': _TpuConflictCategory.RECURRENCE,
+    'STATUS': _TpuConflictCategory.STATE,
+    'SEQUENCE': _TpuConflictCategory.STATE,
+    'SUMMARY': _TpuConflictCategory.TEXT,
+    'DESCRIPTION': _TpuConflictCategory.TEXT,
+    'LOCATION': _TpuConflictCategory.TEXT,
+    'BEGIN': _TpuConflictCategory.ORDER_OR_STRUCTURE,
+    'END': _TpuConflictCategory.ORDER_OR_STRUCTURE,
+}
+
+
 def _error_chain(error):
     pending, seen = [error], set()
     while pending:
@@ -136,7 +165,11 @@ def _warn_fetch_failure(stage, export, started, error):
     merge_failure = getattr(error, '_tpu_merge_failure', None)
     detail = ''
     if stage == 'parse_merge' and isinstance(merge_failure, _TpuMergeFailure):
-        detail = f' merge_reason={merge_failure.value[0]}'
+        category = getattr(error, '_tpu_conflict_category', None)
+        if (merge_failure is _TpuMergeFailure.CONFLICTING_EVENT_VERSION
+                and isinstance(category, _TpuConflictCategory)):
+            detail = f' conflict_category={category.value}'
+        detail += f' merge_reason={merge_failure.value[0]}'
     logger.warning(
         'TPU fetch failed stage=%s export=%s elapsed_ms=%d error=%s http_status=%s%s',
         stage, export, max(0, int((time.perf_counter() - started) * 1000)),
@@ -513,6 +546,19 @@ def _tpu_event_version(component) -> list[str]:
     return comparable.content_lines()
 
 
+def _tpu_conflict_category(first_version: list[str], second_version: list[str]) -> _TpuConflictCategory:
+    differences = Counter(first_version)
+    differences.subtract(second_version)
+    categories = {
+        _TPU_CONFLICT_PROPERTIES.get(line.partition(':')[0].partition(';')[0],
+                                     _TpuConflictCategory.OTHER)
+        for line, count in differences.items() if count
+    }
+    if len(categories) > 1:
+        return _TpuConflictCategory.MULTIPLE
+    return next(iter(categories), _TpuConflictCategory.ORDER_OR_STRUCTURE)
+
+
 def _merge_tpu_calendars(calendars: Iterable[Calendar], *, own_components=False) -> Calendar:
     """Combine overlapping exports without dropping distinct recurrence instances.
 
@@ -539,8 +585,16 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar], *, own_components=False)
                     raise _TpuMergeFailure.DUPLICATE_IDENTITY.as_error()
                 identities_seen_in_calendar.add(identity)
                 if identity in events:
-                    if _tpu_event_version(events[identity]) != _tpu_event_version(component):
-                        raise _TpuMergeFailure.CONFLICTING_EVENT_VERSION.as_error()
+                    first_version = _tpu_event_version(events[identity])
+                    second_version = _tpu_event_version(component)
+                    if first_version != second_version:
+                        error = _TpuMergeFailure.CONFLICTING_EVENT_VERSION.as_error()
+                        try:
+                            error._tpu_conflict_category = _tpu_conflict_category(first_version, second_version)
+                        except Exception:
+                            # Diagnostics must preserve the original rejection.
+                            pass
+                        raise error
                     continue
                 semantic_key = _tpu_semantic_properties(
                     component, include_status_sequence=True,

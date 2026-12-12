@@ -787,7 +787,7 @@ class ClosedBetaApplication:
                 self.access.previewed()
                 return response
             if command in {'/weekly_preview', '/preparations', '/update_all', '/update_schedule'}:
-                return self.preview()
+                return self.preview(compact_tpu_failure=command == '/update_schedule')
             if command in {'/start', '/connect_tpu', '/attendance', '/sleep', '/travel', '/calendar_status'}:
                 return self.handler.handle_text(chat_id, text)
             return self.reply(self.HELP)
@@ -1356,6 +1356,13 @@ class ClosedBetaApplication:
                           and not prefs.subject_is_excluded(event.title)]
                 if not read.is_pending():
                     return
+                if operation is not None:
+                    preferences = operation.published_plan.get('replacement_preferences', {})
+                    suppressed = set(preferences.get('no_preparation', ()))
+                    # The placement worker only warms automatic preparation slots.
+                    if all(event.id in suppressed or event.metadata.get('auto_preparation') is False
+                           for event in events):
+                        return
                 with preview_stage('speculative_placement'):
                     if operation is None:
                         self._initial_plan_draft(settings, now, events, busy, placement_cache=candidate)
@@ -1856,7 +1863,7 @@ class ClosedBetaApplication:
         return (source, prefetched_read) if prefetched_read is not None else None
 
     @preview_stage('preview_total')
-    def preview(self, *, background=False):
+    def preview(self, *, background=False, compact_tpu_failure=False):
         denied = self.access.guard()
         if denied:
             return denied
@@ -1867,6 +1874,12 @@ class ClosedBetaApplication:
             if background:
                 raise
             self.pending = None
+            if compact_tpu_failure:
+                _logger.warning('TPU preview unavailable; plan not built')
+                return self.reply('Не удалось загрузить расписание ТПУ. Новый план не готов. '
+                                  'Google Calendar не изменён.\n\n'
+                                  f'Повтори /update_schedule через {tpu_preview_cache.FAILURE_COOLDOWN} секунд '
+                                  'или открой сохранённое расписание — /saved_schedule.')
             _logger.warning('TPU preview unavailable; showing saved schedule')
             return self.reply('Не удалось загрузить расписание ТПУ. Сохранённые данные могут быть устаревшими. '
                               'Для обновления повтори запрос позже.\n\n' + self.access.saved_schedule_text())

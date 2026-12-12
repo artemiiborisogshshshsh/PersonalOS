@@ -9,7 +9,7 @@ from tests.test_closed_beta_runtime import application
 def test_plan_preview_failure_returns_safe_runtime_code_and_class(tmp_path, caplog, command):
     app = application(tmp_path)
 
-    def fail():
+    def fail(**_options):
         raise TimeoutError('private URL, token, and provider response')
 
     app.preview = fail
@@ -28,7 +28,7 @@ def test_plan_preview_unknown_exception_class_is_hidden(tmp_path, caplog):
     app = application(tmp_path)
     private_type = type('PrivateFailure', (Exception,), {})
 
-    def fail():
+    def fail(**_options):
         raise private_type('secret failure details')
 
     app.preview = fail

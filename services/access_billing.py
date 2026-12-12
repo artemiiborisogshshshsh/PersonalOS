@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import unicodedata
 from tempfile import NamedTemporaryFile
 
@@ -68,7 +69,7 @@ def _currency(value: str) -> str:
 class AccessBillingStore:
     """One shared durable ledger for all users, backed by a local SQLite file."""
 
-    def __init__(self, path: Path | str, *, read_only: bool = False):
+    def __init__(self, path: Path | str, *, read_only: bool = False, setup_timeout: float = 30):
         self.path = Path(path)
         self.read_only = read_only
         if any(parent.is_symlink() for parent in (self.path, *self.path.parents)):
@@ -86,8 +87,9 @@ class AccessBillingStore:
             pass
         else:
             os.close(descriptor)
-        self.path.chmod(0o600)
-        with self._transaction() as db:
+        if stat.S_IMODE(self.path.stat().st_mode) != 0o600:
+            self.path.chmod(0o600)
+        with self._transaction(timeout=setup_timeout) as db:
             schema = """
                 CREATE TABLE IF NOT EXISTS access_users (
                     user_id TEXT PRIMARY KEY,
@@ -155,10 +157,10 @@ class AccessBillingStore:
                 db.execute("ALTER TABLE access_users ADD COLUMN beta_through TEXT")
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, timeout: float = 30):
         if self.read_only:
             raise AccessBillingError("Ledger was opened read-only")
-        db = sqlite3.connect(str(self.path), timeout=30, isolation_level=None)
+        db = sqlite3.connect(str(self.path), timeout=timeout, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         try:
@@ -219,6 +221,16 @@ class AccessBillingStore:
             return self._status(self._ensure(db, user_id, now), now)
 
     def status(self, user_id: str, now: datetime | None = None) -> dict:
+        now = _now(now)
+        if self.read_only:
+            raise AccessBillingError("Ledger was opened read-only")
+        _identifier(user_id, "user ID")
+        # A known user's entitlement is a read of committed state. Only new
+        # users need to take the ledger's writer lock to provision a row.
+        with self._read_transaction() as db:
+            row = db.execute("SELECT * FROM access_users WHERE user_id = ?", (user_id,)).fetchone()
+            if row is not None:
+                return self._status(row, now)
         return self.ensure_user(user_id, now)
 
     @staticmethod

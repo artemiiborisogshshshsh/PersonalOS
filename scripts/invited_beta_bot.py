@@ -73,6 +73,7 @@ def main():
         logging.getLogger('services.tpu_schedule_source').setLevel(logging.INFO)
         logging.getLogger('services.preview_timing').setLevel(logging.INFO)
         from adapters.google_calendar_adapter import GoogleCalendarAdapter
+        from services.tpu_schedule_source import prepare_tpu_https
         from scripts.closed_beta_bot import instance_lock
         def adapter(chat):
             token = google / (UserRegistryStore._user_id(chat) + '.json')
@@ -95,6 +96,7 @@ def main():
                     redirect_uri=os.environ.get('GOOGLE_OAUTH_REDIRECT_URI', ''),
                 )
                 stage = 'bot_initialization'
+                prepare_tpu_https()
                 bot = InvitedBot(os.environ['TELEGRAM_BOT_TOKEN'], root, adapter,
                                  google_oauth=oauth, open_registration=not args.invite_only)
                 server = None

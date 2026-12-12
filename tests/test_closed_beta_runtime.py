@@ -953,7 +953,7 @@ def test_review_button_excludes_entire_subject_without_choosing_replacement(tmp_
 
 
 @pytest.mark.parametrize('command', ['/weekly_preview', '/update_schedule'])
-def test_tpu_outage_shows_saved_schedule_without_an_approval(tmp_path, monkeypatch, command):
+def test_tpu_outage_handles_saved_schedule_without_an_approval(tmp_path, monkeypatch, command):
     from services.university_schedule_source import UniversityScheduleFetchError
 
     app = application(tmp_path)
@@ -967,8 +967,13 @@ def test_tpu_outage_shows_saved_schedule_without_an_approval(tmp_path, monkeypat
 
     monkeypatch.setattr(app.source, 'fetcher', unavailable)
     reply = app.handle_text('101', command)
-    assert 'могут быть устаревшими' in reply['text']
-    assert reply['text'].endswith(saved)
+    if command == '/weekly_preview':
+        assert 'могут быть устаревшими' in reply['text']
+        assert reply['text'].endswith(saved)
+    else:
+        assert 'Новый план не готов.' in reply['text']
+        assert '/saved_schedule' in reply['text']
+        assert saved not in reply['text']
     assert 'private provider endpoint' not in reply['text']
     assert reply['buttons'] == []
     assert app.pending is None

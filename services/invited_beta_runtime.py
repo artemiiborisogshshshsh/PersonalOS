@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import threading
 import time
 from uuid import uuid4
@@ -24,7 +25,7 @@ from services.telegram_voice_transcription import (
     DAILY_LIMIT, VoiceFailure, VoiceQuotaExhausted, groq_free_api_key, transcribe_voice, valid_voice,
 )
 from services.user_registry import UserRegistryStore
-from services.access_billing import AccessBillingStore
+from services.access_billing import AccessBillingError, AccessBillingStore
 from services.image_schedule import download_telegram_image, ImageScheduleError
 from services.telegram_natural_text_proposals import normalized_request, TEXT_PREVIEW_REQUESTS
 
@@ -35,20 +36,22 @@ timing_logger = logging.getLogger('services.preview_timing')
 
 def atomic_json(path, value):
     temporary = path.with_name('.' + path.name + '.' + uuid4().hex)
+    output = temporary.open('x')
     try:
-        with temporary.open('x') as output:
+        with output:
             os.chmod(temporary, 0o600)
             json.dump(value, output)
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-    finally:
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 class Invitations:
@@ -99,6 +102,11 @@ class Invitations:
                 on_revoke(chat)
 
 
+def _invited_application(directory, chat_id, adapter, *, access_store=None):
+    return ClosedBetaApplication(directory, chat_id, adapter, enable_plan_updates=True,
+                                 access_store=access_store)
+
+
 class InvitedBot(TelegramScheduleBot):
     def __init__(self, token, root, adapter_factory, application_factory=None, google_oauth=None,
                  *, open_registration=False, bot_identity_provider=None):
@@ -109,11 +117,12 @@ class InvitedBot(TelegramScheduleBot):
         self._bot_username = None
         self._identity_loaded = False
         self._identity_lock = threading.Lock()
+        self._preview_adapter = None
         self.adapter_factory = adapter_factory
-        self.application_factory = application_factory or partial(ClosedBetaApplication, enable_plan_updates=True)
+        self.application_factory = application_factory or _invited_application
         self.google_oauth = google_oauth
         self.applications = {}
-        # Lazy construction preserves unknown/invitation-gated account isolation.
+        self._access_store_lock = threading.Lock()
         self.access_store = None
         self.release_delivery = None
         self.release_delivery_stopped = False
@@ -124,8 +133,26 @@ class InvitedBot(TelegramScheduleBot):
         """Drop the cached Calendar client after OAuth saves a token under the account lock."""
         self.applications.pop(str(chat_id), None)
 
+    @contextmanager
+    def _preview_session(self):
+        # Only the HTTPS pool belongs to the bot. Each update owns its own
+        # cookies, headers and request state, including the progress send.
+        with requests.Session() as session:
+            prefix = self.base_url + '/'
+            if self._preview_adapter is not None:
+                session.mount(prefix, self._preview_adapter)
+            try:
+                yield session
+            finally:
+                # Session.close() must not close another worker's connection.
+                session.adapters.pop(prefix, None)
+
     def _fetch_bot_identity(self):
-        response = requests.get(self.base_url + '/getMe', timeout=5)
+        if self._preview_adapter is None:
+            response = requests.get(self.base_url + '/getMe', timeout=5)
+        else:
+            with self._preview_session() as session:
+                response = session.get(self.base_url + '/getMe', timeout=5)
         response.raise_for_status()
         payload = response.json()
         return payload.get('result') if payload.get('ok') else None
@@ -147,11 +174,35 @@ class InvitedBot(TelegramScheduleBot):
                 self._identity_loaded = True
             return self._bot_username
 
-    def _configure_access(self, app):
-        if isinstance(app, ClosedBetaApplication):
+    def _shared_access_store(self, *, setup_timeout=30):
+        with self._access_store_lock:
             if self.access_store is None:
-                self.access_store = AccessBillingStore(self.invites.root / 'access_billing.sqlite3')
-            app.configure_access(self.access_store)
+                self.access_store = AccessBillingStore(self.invites.root / 'access_billing.sqlite3',
+                                                       setup_timeout=setup_timeout)
+            return self.access_store
+
+    def _prepare_access_store(self):
+        # Open only the existing common schema. The first admitted account
+        # still provisions a new installation, and every request checks access.
+        if self.application_factory is not _invited_application:
+            return
+        try:
+            if (self.invites.root / 'access_billing.sqlite3').is_file():
+                # Do not delay polling behind a concurrent SQLite writer.
+                self._shared_access_store(setup_timeout=0)
+        except (AccessBillingError, OSError, sqlite3.Error):
+            logger.warning('Shared ledger initialization deferred until first use.')
+
+    def _create_application(self, directory, chat_id):
+        adapter = self.adapter_factory(chat_id)
+        if self.application_factory is _invited_application:
+            app = self.application_factory(directory / 'state', chat_id, adapter,
+                                           access_store=self._shared_access_store())
+        else:
+            app = self.application_factory(directory / 'state', chat_id, adapter)
+            if isinstance(app, ClosedBetaApplication):
+                app.configure_access(self._shared_access_store())
+        if isinstance(app, ClosedBetaApplication):
             app.access.bot_username_provider = self.bot_username
         return app
 
@@ -192,29 +243,41 @@ class InvitedBot(TelegramScheduleBot):
             record_transport(route, 'preview_message', accepted_at)
         except (requests.RequestException, RuntimeError):
             logger.debug('Telegram preview progress unavailable.')
+            return False
+        return True
 
-    def _start_preview_ack(self, progress, chat_id, route, accepted_at):
+    def _start_preview_ack(self, progress, delivery, chat_id, accepted_at, route):
+        session = delivery.enter_context(self._preview_session())
+        delivered = False
+
         def send():
-            # The worker's reply connection stays owned by the worker.
-            with requests.Session() as session:
+            nonlocal delivered
+            token = message_transport.set(session)
+            try:
+                delivered = self._send_preview_ack(chat_id, route, accepted_at)
+            finally:
+                message_transport.reset(token)
+
+        def finish(thread=None):
+            if thread is not None:
+                with preview_stage('ack'):
+                    thread.join()
+            if delivered:
+                # The progress thread has finished using this chat's connection.
                 token = message_transport.set(session)
-                try:
-                    self._send_preview_ack(chat_id, route, accepted_at)
-                finally:
-                    message_transport.reset(token)
+                delivery.callback(message_transport.reset, token)
 
         thread = threading.Thread(target=send, name='telegram-preview-progress')
         try:
             thread.start()
         except RuntimeError:
-            self._send_preview_ack(chat_id, route, accepted_at)
-        else:
-            def finish():
-                with preview_stage('ack'):
-                    thread.join()
+            with preview_stage('ack'):
+                send()
             progress.callback(finish)
+        else:
+            progress.callback(finish, thread)
 
-    def _handle_locked(self, update, chat_id, directory, access, *, accepted_at=None, progress=None):
+    def _handle_locked(self, update, chat_id, directory, access, *, accepted_at=None, start_ack=None):
         cursor = directory / 'last_update.json'
         if cursor.exists() and update['update_id'] <= json.loads(cursor.read_text()):
             return None
@@ -272,23 +335,22 @@ class InvitedBot(TelegramScheduleBot):
             return self.google_oauth.create_link(chat_id, access['generation'])
         cached = self.applications.get(chat_id)
         if not cached or cached[0] != access['generation']:
-            app = self.application_factory(directory / 'state', chat_id,
-                                           self.adapter_factory(chat_id))
-            self._configure_access(app)
+            app = self._create_application(directory, chat_id)
             self.applications[chat_id] = (access['generation'], app)
         app = self.applications[chat_id][1]
         callback = update.get('callback_query')
-        can_preview = not isinstance(app, ClosedBetaApplication) or app.access.allowed()
+        with preview_stage('dispatch_access'):
+            can_preview = not isinstance(app, ClosedBetaApplication) or app.access.allowed()
         if callback:
             preview_requested = (transport_route(update) in preview_buttons
                                  and not (directory / 'interrupted_update.json').exists())
         if preview_requested and can_preview:
             route = transport_route(update)
-            if progress is None:
+            if start_ack is None:
                 with preview_stage('ack'):
                     self._send_preview_ack(chat_id, route, accepted_at)
             else:
-                self._start_preview_ack(progress, chat_id, route, accepted_at)
+                start_ack(route)
         if callback:
             return app.handle_callback(chat_id, callback.get('data'))
         message = update['message']
@@ -418,8 +480,7 @@ class InvitedBot(TelegramScheduleBot):
                             continue
                         cached = self.applications.get(chat_id)
                         if not cached or cached[0] != access['generation']:
-                            app = self.application_factory(directory / 'state', chat_id, self.adapter_factory(chat_id))
-                            self._configure_access(app)
+                            app = self._create_application(directory, chat_id)
                             self.applications[chat_id] = (access['generation'], app)
                         app = self.applications[chat_id][1]
                         if hasattr(app, 'background_tick'):
@@ -433,9 +494,21 @@ class InvitedBot(TelegramScheduleBot):
             self._maintenance_stop.wait(30)
 
     def run_forever(self, *, workers=4, max_pending=64):
+        # Reuse the startup getMe connection for previews. Long polling keeps
+        # its separate transport. Never retry a possibly delivered POST.
+        adapter = requests.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=workers, max_retries=0)
+        try:
+            self._preview_adapter = adapter
+            self._run_polling(workers=workers, max_pending=max_pending)
+        finally:
+            self._preview_adapter = None
+            adapter.close()
+
+    def _run_polling(self, *, workers, max_pending):
         if self._bot_identity_provider is None:
             self._bot_identity_provider = self._fetch_bot_identity
         self.bot_username()
+        self._prepare_access_store()
         polling = DurablePolling(self, workers=workers, max_pending=max_pending, answer_callback=self.answer_callback)
         transport = requests.Session()
         try:
@@ -712,7 +785,8 @@ class DurablePolling:
 
     def _execute(self, entry, accepted_at):
         bot, chat = self.bot, entry['chat']
-        with bot.invites.locked(chat) as directory:
+        update = entry['update']
+        with bot.invites.locked(chat) as directory, ExitStack() as delivery:
             notice = directory / 'interrupted_update.json'
             if entry['status'] == 'interrupted':
                 atomic_json(notice, {'update_id': entry['update']['update_id']})
@@ -723,7 +797,7 @@ class DurablePolling:
             if entry['status'] == 'queued' and not same_generation:
                 return
             if entry['status'] == 'queued':
-                route = transport_route(entry['update'])
+                route = transport_route(update)
                 log_load = timing_logger.isEnabledFor(logging.INFO) and (
                     route in bot.PREVIEW_COMMANDS or route in preview_buttons)
                 with self.condition:
@@ -742,14 +816,22 @@ class DurablePolling:
                         record_transport(route, 'handler_start', accepted_at)
                     # Join at most one progress send per active worker before
                     # releasing the chat lock or delivering the final reply.
-                    with measure_preview(entry['update']), ExitStack() as progress:
-                        reply = bot._handle_locked(entry['update'], chat, directory, access,
-                                                   accepted_at=accepted_at, progress=progress)
+                    with measure_preview(update), ExitStack() as progress:
+                        start_ack = partial(bot._start_preview_ack, progress, delivery, chat, accepted_at)
+                        reply = bot._handle_locked(update, chat, directory, access,
+                                                   accepted_at=accepted_at, start_ack=start_ack)
                 except Exception:
                     reply = {'text': bot.FAILURE, 'buttons': []}
-                with self.condition:
-                    entry['status'], entry['reply'] = 'completed', reply
-                    self._save()
+                message = update.get('message') or {}
+                # A plain preview can keep its durable started entry through
+                # delivery: either status would recover with the same notice.
+                plain_preview = (route in bot.PREVIEW_COMMANDS and message['text'].startswith('/')
+                                 and len(message['text'].split()) == 1
+                                 and not {'reply_to_message', 'voice', 'photo', 'document'}.intersection(message))
+                if not plain_preview:
+                    with self.condition:
+                        entry['status'], entry['reply'] = 'completed', reply
+                        self._save()
             else:
                 # Never send an old generation's interactive approval buttons.
                 reply = None

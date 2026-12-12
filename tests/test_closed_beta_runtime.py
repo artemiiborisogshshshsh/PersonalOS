@@ -260,6 +260,115 @@ def test_available_calendar_with_changed_source_uses_normal_update_path(tmp_path
     assert inspect_recovery(app, operation, [], [], signature, NOW) is None
 
 
+def test_hidden_but_readable_calendar_is_verified_by_saved_id(tmp_path):
+    from tests.test_published_plan_updates import crash_then_change_source
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    original = next(iter(app.operations.load_all().values()))
+    bound_id = original.published_plan['calendar_id']
+    before = list(calendar.writes)
+    calendar.list_visible_calendars = Mock(return_value=[{'id': 'external', 'summary': bound_id}])
+    calendar.calendar_is_accessible = Mock(side_effect=lambda key: key == bound_id)
+    calendar.list_events_in_calendar = Mock(wraps=calendar.list_events_in_calendar)
+    preview = app.handle_text('101', '/update_schedule')
+    assert preview['buttons'][0][0]['text'] == 'Сверить частичную запись'
+    assert 'Частичная запись сверена' in app.handle_callback('101', confirmation(preview))['text']
+    plan = app.handle_text('101', '/update_schedule')
+    assert 'Обновление плана' in plan['text'] and 'верни прежний календарь в список' in plan['text']
+    assert not plan['buttons'] and app.pending is None
+    assert {call.args[0] for call in calendar.list_events_in_calendar.call_args_list} == {'external', bound_id}
+    assert calendar.writes == before
+
+
+def test_inaccessible_binding_returns_a_dated_plan_and_preserves_journal(tmp_path):
+    from tests.test_published_plan_updates import crash_then_change_source
+    app, calendar, _ = crash_then_change_source(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    before = list(calendar.writes)
+    bound_id = operation.published_plan['calendar_id']
+    # The replacement has the same display name as the lost calendar.
+    calendar.list_visible_calendars = Mock(return_value=[{'id': 'another', 'summary': bound_id}])
+    calendar.calendar_is_accessible = Mock(return_value=False)
+    calendar.list_events_in_calendar = Mock(wraps=calendar.list_events_in_calendar)
+    for command in ('/update_schedule', '/weekly_preview'):
+        result = app.handle_text('101', command)
+        assert 'Старый журнал сохранён' in result['text'], result['text']
+        buttons = [button for row in result['buttons'] for button in row]
+        details = next(b for b in buttons if b['text'] == 'План по датам')
+        page = app.handle_callback('101', details['callback_data'])
+        assert 'ОС' in page['text'] and '–' in page['text']
+        assert app.pending is None and all('pilot:apply:' not in b['callback_data'] for b in buttons)
+    assert {c.args[0] for c in calendar.list_events_in_calendar.call_args_list} == {'another'}
+    assert app.operations.load(operation.id) == operation
+    assert calendar.writes == before
+
+
+@pytest.mark.parametrize('fused', [False, True])
+def test_create_missing_calendar_from_dated_preview_checks_empty_collection_once(tmp_path, monkeypatch, fused):
+    from adapters.google_calendar_adapter import GoogleCalendarAdapter
+    from tests.test_calendar_availability_service import AvailabilityPages
+    from tests.test_published_plan_updates import setup
+    app, calendar, _, _ = setup(tmp_path)
+    old = next(iter(app.operations.load_all().values())).published_plan['calendar_id']
+    del calendar.calendars[old]
+    before = list(calendar.writes)
+
+    def create(name, marker, *, allow_create, before_create):
+        assert allow_create and marker
+        before_create()
+        calendar.calendars['new-calendar'] = name
+        return 'new-calendar'
+
+    calendar.create_replacement_calendar = Mock(side_effect=create)
+    result = app.handle_text('101', '/update_schedule')
+    def action(card, title):
+        return next(button['callback_data'] for row in card['buttons'] for button in row if button['text'] == title)
+
+    page = app.handle_callback('101', action(result, 'План по датам'))
+    summary = app.handle_callback('101', action(page, 'К сводке'))
+    assert 'Новый календарь готов' in app.handle_callback('101', action(summary, 'Создать новый календарь'))['text']
+    calendar.create_replacement_calendar.assert_called_once()
+    calendar.calendar_is_empty_for_preview = Mock(return_value=True)
+    if fused:
+        google = GoogleCalendarAdapter()
+
+        def read(identifier, token):
+            if identifier is None:
+                return {'items': [{'accessRole': 'owner', **item} for item in calendar.list_visible_calendars()]}
+            return {'kind': 'calendar#events', 'accessRole': 'owner', 'items': []}
+
+        google.service = AvailabilityPages(read)
+        app._last_calendar_list = calendar.list_visible_calendars()
+        monkeypatch.setattr(type(calendar), 'calendar_is_empty_for_preview',
+                            lambda self, key: google.calendar_is_empty_for_preview(key), raising=False)
+        monkeypatch.setattr(type(calendar), 'prefetch_preview_availability',
+                            lambda self, *args, **kwargs: google.prefetch_preview_availability(*args, **kwargs),
+                            raising=False)
+        monkeypatch.setattr(type(calendar), 'list_availability_events',
+                            lambda self, *args, **kwargs: google.list_availability_events(*args, **kwargs),
+                            raising=False)
+    calendar.get_preview_event_pairs = Mock(side_effect=lambda cal, ids, **kwargs: {} if not ids else pytest.fail())
+    plan = app.handle_text('101', '/weekly_preview')
+    assert action(plan, 'Подтвердить запись') and action(plan, 'План по датам')
+    if fused:
+        calendar.calendar_is_empty_for_preview.assert_not_called()
+        assert google.service.round_trips == [[(None, None), ('new-calendar', None), ('new-calendar', 'full-empty')]]
+    else:
+        calendar.calendar_is_empty_for_preview.assert_called_once_with('new-calendar')
+    assert calendar.writes == before
+    assert all(cal != 'new-calendar' for cal, _ in calendar.remote)
+
+    conflicting_uid = next(iter(app.pending[3]['rows']))
+    calendar.get_event_pairs = Mock(side_effect=lambda _, identities: {
+        uid: ({'id': 'manual', 'etag': 'fresh', 'iCalUID': uid}, None) if uid == conflicting_uid else (None, None)
+        for uid in identities
+    })
+    approval = app.handle_callback('101', action(plan, 'Подтвердить запись'))
+    assert 'существующим UID' in approval['text']
+    assert calendar.get_event_pairs.call_args.args[0] == 'new-calendar'
+    assert conflicting_uid in calendar.get_event_pairs.call_args.args[1]
+    assert calendar.writes == before
+
+
 def test_class_recovery_uncertain_calendar_create_resumes_without_duplicate(tmp_path):
     app, old_id, _ = _publish_class_only(tmp_path / 'tenant')
     _remove_calendar(app, old_id)
@@ -844,7 +953,7 @@ def test_review_button_excludes_entire_subject_without_choosing_replacement(tmp_
 
 
 @pytest.mark.parametrize('command', ['/weekly_preview', '/update_schedule'])
-def test_tpu_outage_shows_saved_schedule_without_an_approval(tmp_path, monkeypatch, command):
+def test_tpu_outage_handles_saved_schedule_without_an_approval(tmp_path, monkeypatch, command):
     from services.university_schedule_source import UniversityScheduleFetchError
 
     app = application(tmp_path)
@@ -858,9 +967,27 @@ def test_tpu_outage_shows_saved_schedule_without_an_approval(tmp_path, monkeypat
 
     monkeypatch.setattr(app.source, 'fetcher', unavailable)
     reply = app.handle_text('101', command)
-    assert 'могут быть устаревшими' in reply['text']
-    assert reply['text'].endswith(saved)
+    if command == '/weekly_preview':
+        assert 'могут быть устаревшими' in reply['text']
+        assert reply['text'].endswith(saved)
+    else:
+        assert 'Новый план не готов.' in reply['text']
+        assert '/saved_schedule' in reply['text']
+        assert saved not in reply['text']
     assert 'private provider endpoint' not in reply['text']
     assert reply['buttons'] == []
     assert app.pending is None
     assert not app.adapter.writes
+
+
+def test_parsed_export_returns_independent_events_and_revalidates_changed_bytes(tmp_path):
+    source = SimpleNamespace(id='local', display_name='Schedule', kind='local_file', location=tmp_path / 'plan.ics')
+    source.location.write_bytes(ICS)
+    reader = PilotSource(None)
+    reader.events(source)[0].uid = 'changed-by-caller'
+    assert reader.events(source)[0].uid == 'pilot-lecture'
+    source.location.write_bytes(ICS.replace(b'pilot-lecture', b'another-lecture'))
+    assert reader.events(source)[0].uid == 'another-lecture'
+    source.location.write_bytes(ICS.replace(b'DTEND:', b'INVALID:'))
+    with pytest.raises(ValueError):
+        reader.events(source)

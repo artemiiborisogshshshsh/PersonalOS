@@ -103,6 +103,11 @@ def fetch_university_schedule(
     allow_empty: bool = False,
 ) -> UniversityScheduleFetchResult:
     """Download, validate and atomically save an iCalendar schedule feed."""
+    content = _download_university_schedule(source_url, timeout_seconds, session)
+    return save_university_schedule(content, output_path, source_url, allow_empty=allow_empty)
+
+
+def _download_university_schedule(source_url, timeout_seconds, session):
     parsed_url = urlparse(source_url)
     if parsed_url.scheme != 'https' or not parsed_url.netloc:
         raise ValueError('University schedule source must be an HTTPS URL')
@@ -121,9 +126,19 @@ def fetch_university_schedule(
             'Could not download the university schedule feed'
         ) from error
 
-    return save_university_schedule(
-        response.content, output_path, source_url, allow_empty=allow_empty,
-    )
+    return response.content
+
+
+def _parse_university_schedule(content: bytes, *, allow_empty: bool = False) -> tuple[Calendar, int]:
+    try:
+        calendar = Calendar.from_ical(content)
+    except (TypeError, ValueError) as error:
+        raise UniversityScheduleFetchError(
+            'The university source did not return a valid ICS calendar'
+        ) from error
+    if calendar.name != 'VCALENDAR':
+        raise UniversityScheduleFetchError('The university source did not return a valid ICS calendar')
+    return calendar, _validate_schedule_events(calendar, allow_empty=allow_empty)
 
 
 def save_university_schedule(
@@ -138,16 +153,7 @@ def save_university_schedule(
     Empty calendars are permitted only for explicitly staged partial ranges;
     the final published schedule must retain the default nonempty validation.
     """
-    try:
-        calendar = Calendar.from_ical(content)
-    except (TypeError, ValueError) as error:
-        raise UniversityScheduleFetchError(
-            'The university source did not return a valid ICS calendar'
-        ) from error
-
-    if calendar.name != 'VCALENDAR':
-        raise UniversityScheduleFetchError('The university source did not return a valid ICS calendar')
-    event_count = _validate_schedule_events(calendar, allow_empty=allow_empty)
+    calendar, event_count = _parse_university_schedule(content, allow_empty=allow_empty)
 
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)

@@ -14,13 +14,17 @@ from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from adapters.google_calendar_adapter import CalendarUpdateRejected
 from models import EventType, PersonalEventState
 from services.preview_timing import preview_stage
+from services.tpu_preview_cache import shared_tpu_observation
 from services.attendance_preferences import AttendancePreferenceStore
-from services.adaptive_preparation_service import AdaptivePreparationService
-from services.calendar_availability_service import CalendarAvailabilityService
+from services.adaptive_preparation_service import (
+    AdaptivePreparationService, CalendarRoute, DraftOperation, PreparationPlacementCache,
+)
+from services.calendar_availability_service import CalendarAvailabilityService, calendars_with_binding
 from services.draft_operation_store import DraftOperationStore
-from services.learning_lifecycle import REMAINDER_PREFIX, plan_learning_preparations
+from services.learning_lifecycle import REMAINDER_PREFIX, default_lesson_deadlines, plan_learning_preparations
 from services.weekly_plan_service import FixedCommitment
 from services.user_facing_errors import provider_hint
 
@@ -28,6 +32,10 @@ from services.user_facing_errors import provider_hint
 _ARCHIVED_DELETION_PREVIEW_NOTICE = (
     'Для записи в Google Calendar попроси оператора сверить архивную отметку об удалении.'
 )
+_UNKNOWN_PREPARATION_NOTICE = ('Для одной из ранее удалённых подготовок в архиве нет занятия. '
+                               'Автоподготовки к прежним занятиям отложены до сверки.')
+_HOMEWORK_EDIT_NEEDS_OPERATOR = ('Google Calendar изменился, и результат записи подготовки нельзя подтвердить. '
+                                 'Журнал сохранён. Обратись к оператору для сверки.')
 
 
 def digest(value):
@@ -73,6 +81,14 @@ def unplaced_preparation_lines(reasons, rows, timezone):
 
 
 class PlanConflict(ValueError):
+    pass
+
+
+class CalendarBusyConflict(PlanConflict):
+    pass
+
+
+class TutoringBusyConflict(CalendarBusyConflict):
     pass
 
 
@@ -266,6 +282,9 @@ class PublishedPlanUpdates:
                 return self.app.reply('Нет проверенной опубликованной версии для разбора Calendar.')
             operation = operations[0]
             if operation.pending_plan_update or operation.projection_pending:
+                if operation.pending_plan_update.get('homework_edit'):
+                    return self.app.reply('Открой /update_schedule для проверки сохранённой записи подготовки. '
+                                          'Если проверка покажет ручное изменение, обратись к оператору.')
                 return self.app.reply('Сначала заверши начатое обновление или удаление плана.')
             base = operation.published_plan
             calendar = base['calendar_id']
@@ -331,34 +350,15 @@ class PublishedPlanUpdates:
             raise PlanConflict('Решение об удалении без исходной строки неоднозначно; нужен оператор.')
         return observed
 
-    def reconcile_archived_deletion(self, reference):
-        self._require_access()
-        if not re.fullmatch(r'[0-9a-fA-F]{12}', reference):
-            raise PlanConflict('После /review_calendar archive укажи код архивной записи из 12 символов.')
-        operations = list(self.app.operations.load_all().values())
-        if len(operations) != 1 or operations[0].status != 'confirmed' or not operations[0].published_plan:
-            raise PlanConflict('Для сверки нужен один проверенный опубликованный план.')
-        operation = operations[0]
-        if operation.pending_plan_update or operation.projection_pending or operation.pending_calendar_writes:
-            raise PlanConflict('Сначала заверши начатое обновление или удаление плана.')
-        base = operation.published_plan
-        decisions = base.get('manual_resolutions', {})
-        matches = [uid for uid in decisions if digest(uid)[:12] == reference.lower()]
-        if len(matches) != 1:
-            raise PlanConflict('По этому коду не удалось однозначно найти архивную отметку об удалении.')
-        uid = matches[0]
-        decision = decisions[uid]
-        if uid in base['rows'] or not isinstance(decision, dict) or decision.get('kind') != 'deleted':
-            raise PlanConflict('По этому коду нет принятой архивной отметки об удалении.')
-        observed = self._archived_deletion_observations(decision)
+    @staticmethod
+    def _archived_event_id(observed):
         saved = [item for item in observed.values() if item is not None]
         ids = {item['id'] for item in saved}
         if len(ids) != 1 or not all(item['id'].strip() and item['etag'].strip() for item in saved):
             raise PlanConflict('В архиве нет однозначной версии удалённого события; нужен оператор.')
-        event_id = ids.pop()
-        calendar = base['calendar_id']
-        if not self.app._connected() or calendar not in {item['id'] for item in self.app._last_calendar_list}:
-            raise PlanConflict('Опубликованный календарь недоступен.')
+        return ids.pop()
+
+    def _stable_archived_observations(self, calendar, uid, event_id, observed):
         adapter = self.app.adapter
         read_pairs = getattr(adapter, 'get_event_pairs', None)
 
@@ -385,8 +385,34 @@ class PublishedPlanUpdates:
         first = read_observations()
         if first != read_observations():
             raise PlanConflict('Отметка Calendar изменилась во время проверки; повтори сверку позже.')
-        refreshed = {route: {**item, 'etag': first[route]['etag']} if item is not None else None
+        return {route: {**item, 'etag': first[route]['etag']} if item is not None else None
                      for route, item in observed.items()}
+
+    def reconcile_archived_deletion(self, reference):
+        self._require_access()
+        if not re.fullmatch(r'[0-9a-fA-F]{12}', reference):
+            raise PlanConflict('После /review_calendar archive укажи код архивной записи из 12 символов.')
+        operations = list(self.app.operations.load_all().values())
+        if len(operations) != 1 or operations[0].status != 'confirmed' or not operations[0].published_plan:
+            raise PlanConflict('Для сверки нужен один проверенный опубликованный план.')
+        operation = operations[0]
+        if operation.pending_plan_update or operation.projection_pending or operation.pending_calendar_writes:
+            raise PlanConflict('Сначала заверши начатое обновление или удаление плана.')
+        base = operation.published_plan
+        decisions = base.get('manual_resolutions', {})
+        matches = [uid for uid in decisions if digest(uid)[:12] == reference.lower()]
+        if len(matches) != 1:
+            raise PlanConflict('По этому коду не удалось однозначно найти архивную отметку об удалении.')
+        uid = matches[0]
+        decision = decisions[uid]
+        if uid in base['rows'] or not isinstance(decision, dict) or decision.get('kind') != 'deleted':
+            raise PlanConflict('По этому коду нет принятой архивной отметки об удалении.')
+        observed = self._archived_deletion_observations(decision)
+        event_id = self._archived_event_id(observed)
+        calendar = base['calendar_id']
+        if not self.app._connected() or calendar not in {item['id'] for item in self.app._last_calendar_list}:
+            raise PlanConflict('Опубликованный календарь недоступен.')
+        refreshed = self._stable_archived_observations(calendar, uid, event_id, observed)
         if self.app.operations.load_all() != {operation.id: operation}:
             raise PlanConflict('Опубликованный план изменился во время проверки; повтори сверку позже.')
 
@@ -479,7 +505,7 @@ class PublishedPlanUpdates:
             return self.app.reply(detail + ' Записи в Calendar не было; открой /review_calendar.')
 
     def validate(self, operation, payload=None, *, preview=False, preview_reads=None,
-                 archived_etag_changes=None):
+                 archived_etag_changes=None, local_checkpoint=False, identity_collection=None):
         base = operation.published_plan
         if not base:
             raise PlanConflict('У этого плана нет снимка опубликованной версии. Нужна проверка оператором; миграции нет.')
@@ -487,7 +513,10 @@ class PublishedPlanUpdates:
         # Identity is pinned, never rediscovered by a mutable calendar title.
         if preview_reads is None or calendar not in preview_reads:
             with preview_stage('calendar_plan_calendar_list'):
-                if calendar not in {item['id'] for item in self.app.adapter.list_visible_calendars()}:
+                listed = self.app.adapter.list_visible_calendars()
+                if preview or local_checkpoint:
+                    listed, _ = calendars_with_binding(self.app.adapter, listed, calendar)
+                if calendar not in {item['id'] for item in listed}:
                     raise PlanConflict('Опубликованный календарь недоступен.')
             if preview_reads is not None:
                 preview_reads[calendar] = {}
@@ -549,7 +578,10 @@ class PublishedPlanUpdates:
                             # exact UID observations, not a second full scan.
                             fresh = read_pairs(calendar, missing)
                         else:
-                            fresh = preview_pairs(calendar, missing, exact_uids=exact_uids)
+                            options = {}
+                            if identity_collection and identity_collection[0] == calendar:
+                                options['first_page'] = identity_collection[1]
+                            fresh = preview_pairs(calendar, missing, exact_uids=exact_uids, **options)
                         observed.update(((uid, event_id), fresh[uid]) for uid, event_id in missing.items())
                     pairs = {uid: observed[(uid, event_id)] for uid, event_id in identities.items()}
             else:
@@ -577,12 +609,12 @@ class PublishedPlanUpdates:
                     reason = 'изменился ID удалённого события'
                 elif candidate.get('etag') != expected['etag']:
                     etag = candidate.get('etag')
-                    if (preview and archived_etag_changes is not None
+                    if (archived_etag_changes is not None
                             and isinstance(etag, str) and etag.strip()
                             and expected['etag'].strip()
                             and all('iCalUID' not in item or item['iCalUID'] == uid
                                     for item in (remote, by_id) if isinstance(item, dict))):
-                        # Allow this version change only when rendering a read-only preview.
+                        # Only a read-only caller may collect drift for separate verification.
                         archived_etag_changes.add(uid)
                         continue
                     reason = 'изменилась версия отметки об удалении'
@@ -662,11 +694,19 @@ class PublishedPlanUpdates:
     def effective_events(base, events, *, published_times=False):
         """Apply protected Calendar decisions before deriving any busy time."""
         decisions = base.get('manual_resolutions', {})
+        preferences = base.get('replacement_preferences', {})
+        excluded = set(preferences.get('excluded', []))
+        no_preparation = set(preferences.get('no_preparation', []))
         effective = []
         for event in events:
             decision = decisions.get(event.id, {})
-            if decision.get('kind') == 'deleted':
+            if decision.get('kind') == 'deleted' or event.id in excluded:
                 continue
+            if event.id in no_preparation:
+                event = replace(event, metadata={**event.metadata, 'auto_preparation': False})
+            span = preferences.get('class_moves', {}).get(event.id)
+            if span and not decision:
+                event = replace(event, start_time=datetime.fromisoformat(span[0]), end_time=datetime.fromisoformat(span[1]))
             row = decision.get('row') if decision.get('kind') == 'moved' else None
             if row is None and published_times:
                 row = base.get('rows', {}).get(event.id)
@@ -680,24 +720,21 @@ class PublishedPlanUpdates:
         """Use effective lesson times for default deadlines, including manual moves."""
         if not hasattr(self.app, 'learning'):
             return []
-        lessons = deepcopy(self.app.learning.store.lessons())
+        lessons = self.app.learning.store.lessons()
         effective = {event.id: event for event in events}
         decisions = base.get('manual_resolutions', {})
         for lesson in lessons:
             key = lesson.get('source_personal_id') or lesson['id']
-            if decisions.get(key, {}).get('kind') == 'deleted':
+            preferences = base.get('replacement_preferences', {})
+            if decisions.get(key, {}).get('kind') == 'deleted' or key in preferences.get('excluded', []):
                 lesson['active'] = False
+            if key in preferences.get('no_preparation', []):
+                lesson['auto_preparation'] = False
             if key in effective:
                 event = effective[key]
                 lesson.update(start=event.start_time.isoformat(), end=event.end_time.isoformat())
-        for lesson in lessons:
-            if lesson['due_explicit']:
-                continue
-            following = [row for row in lessons if row['active'] and not row.get('attendance_opt_out')
-                         and row['course'].casefold() == lesson['course'].casefold()
-                         and row['event_type'] == lesson['event_type']
-                         and datetime.fromisoformat(row['start']) > datetime.fromisoformat(lesson['start'])]
-            lesson['due_at'] = min(following, key=lambda row: datetime.fromisoformat(row['start']))['start'] if following else None
+        for lesson, deadline in default_lesson_deadlines(lessons):
+            lesson['due_at'] = deadline
         return lessons
 
     @staticmethod
@@ -725,13 +762,32 @@ class PublishedPlanUpdates:
                                        'Запись остановлена; нужен пересчёт свободного времени.')
 
     def build(self, operation, settings, now, events, signature, busy, *, preview_reads=None,
-              archived_etag_changes=None):
+              archived_etag_changes=None, identity_collection=None, placement_candidate=None):
         with preview_stage('plan_baseline_check'):
             remotes = self.validate(operation, preview=archived_etag_changes is not None or preview_reads is not None,
                                     preview_reads=preview_reads,
-                                    archived_etag_changes=archived_etag_changes)
+                                    archived_etag_changes=archived_etag_changes,
+                                    identity_collection=identity_collection)
         base = operation.published_plan
         calendar = base['calendar_id']
+        if base.get('replacement_needs_publication') and not base['rows']:
+            placement_cache = getattr(self.app, '_replacement_preparation_placement', None)
+            if placement_cache is None:
+                placement_cache = self.app._replacement_preparation_placement = PreparationPlacementCache()
+            placement_cache.offer(placement_candidate)
+            candidate, selected = self._personal_calendar_draft(
+                operation, settings, now, events, busy, placement_cache=placement_cache)
+            selected = [event for event in selected if event.start_time > now]
+            candidate.blocks = [replace(block, status='confirmed') for block in candidate.blocks if block.start > now]
+            if any(block.manual_conflict for block in candidate.blocks):
+                error = PlanConflict('Ранее перенесённая подготовка пересекается с занятым временем.')
+                error.preview_operation, error.preview_events = candidate, selected
+                raise error
+            candidate.id, candidate.version = operation.id, operation.version + 1
+            candidate.content_hash, candidate.calendar_id = signature, calendar
+            candidate.calendar_ids = dict(operation.calendar_ids)
+            return {'base_hash': digest(base), 'signature': signature, 'rows': self.rows(candidate, selected),
+                    'operation': DraftOperationStore._serialize(candidate), 'attempted': [], 'applied': {}}
         tpu_moves = set(getattr(self.app, 'verified_tpu_moves', {}))
         opted_out = {event.id for event in events
                      if event.metadata.get('attendance_choice') is False
@@ -919,6 +975,9 @@ class PublishedPlanUpdates:
         owned = {(calendar, remote['id']) for remote in remotes.values() if remote}
         for uid, row in payload['rows'].items():
             old = operation.published_plan['rows'].get(uid)
+            if (operation.published_plan.get('replacement_needs_publication') and row['kind'] == 'class'
+                    and self.app.classes.projection_state.get(uid).get('calendar_id') not in (None, calendar)):
+                raise PlanConflict('У занятия есть привязка к другому календарю. Запись остановлена.')
             if uid in operation.published_plan.get('manual_resolutions', {}):
                 decision = operation.published_plan['manual_resolutions'][uid]
                 expected = decision.get('row', old)
@@ -939,12 +998,468 @@ class PublishedPlanUpdates:
                                  if (item.calendar_id, item.event_id) not in owned
                                  and item.start < data.dtend and item.end > data.dtstart), None)
                 if conflict is not None:
-                    reason = ('В Calendar появился конфликт.' if conflict.calendar_id is not None
-                              else 'Появилось пересечение с занятием по репетиторству.')
-                    raise PlanConflict(f'{reason} Запись остановлена; нужен новый preview.')
+                    if conflict.calendar_id is None:
+                        raise TutoringBusyConflict('Появилось пересечение с занятием по репетиторству. '
+                                                  'Запись остановлена; нужен новый preview.')
+                    raise CalendarBusyConflict('В Calendar появился конфликт. Запись остановлена; нужен новый preview.')
         return remotes
 
-    def preview(self, operation, settings, now, events, signature, busy):
+    def _verified_partial_checkpoint(self, operation):
+        """Reconstruct only the effects of this journal that Calendar still proves."""
+        journal = operation.pending_plan_update
+        base = operation.published_plan
+        conflict = 'Не удалось однозначно сверить частичную запись. Журнал сохранён; нужен оператор.'
+        core = {'base_hash', 'signature', 'operation', 'rows', 'attempted', 'applied'}
+        optional = {'tpu_moves', 'retained_attendance_classes', 'retained_without_replacement', 'attendance_restores'}
+        if (operation.status != 'confirmed' or not operation.projection_pending
+                or operation.pending_calendar_writes or not core.issubset(journal) or set(journal) - core - optional
+                or journal.get('base_hash') != digest(base)):
+            raise PlanConflict(conflict)
+        rows, attempted, applied = journal['rows'], journal['attempted'], journal['applied']
+        candidate = DraftOperationStore._deserialize(journal['operation'])
+        if (candidate.id != operation.id or candidate.version != operation.version + 1
+                or candidate.calendar_id != base['calendar_id']
+                or not isinstance(attempted, list) or len(attempted) != len(set(attempted))
+                or not isinstance(rows, dict) or not isinstance(applied, dict)
+                or not set(attempted).issubset(rows) or not set(applied).issubset(rows)
+                or not set(candidate.pending_calendar_writes).issubset(attempted)
+                or set(candidate.pending_calendar_writes.values()) - {'insert', 'update'}
+                or set(attempted).intersection(base.get('manual_resolutions', {}))
+                or set(attempted).intersection(base.get('attendance_deletions', {}))):
+            raise PlanConflict(conflict)
+
+        # Exact lookups detect foreign UIDs, manual edits, deletions and ambiguous
+        # unacknowledged inserts. In particular, absence after an insert is not
+        # evidence that the insert never happened.
+        archive_drift = set()
+        remotes = self.validate(operation, journal, archived_etag_changes=archive_drift, local_checkpoint=True)
+        checkpoint = deepcopy(operation)
+        previous_archives = {}
+        for uid in sorted(archive_drift):
+            decision = checkpoint.published_plan['manual_resolutions'][uid]
+            observed = self._archived_deletion_observations(decision)
+            refreshed = self._stable_archived_observations(base['calendar_id'], uid,
+                                                          self._archived_event_id(observed), observed)
+            previous_archives[uid] = observed
+            decision['observed'] = refreshed
+        for uid, event_id in applied.items():
+            if uid in base.get('manual_resolutions', {}):
+                continue  # validate checked both routes against the saved decision.
+            if (not remotes.get(uid) or remotes[uid]['id'] != event_id
+                    or not self.matches(remotes[uid], rows[uid]['data'])):
+                raise PlanConflict(conflict)
+        identities = {uid: remotes[uid]['id'] for uid in attempted if remotes.get(uid)}
+        if set(identities) != set(attempted):
+            raise PlanConflict(conflict)
+        reader = getattr(self.app.adapter, 'get_event_pairs', None)
+        pairs = reader(base['calendar_id'], identities) if identities and callable(reader) else {}
+        checkpoint_blocks = {item.id: item for item in checkpoint.blocks}
+        target_blocks = {item.id: item for item in candidate.blocks}
+        class_rows = {}
+        previous_rows = {}
+        for uid, event_id in identities.items():
+            old = base['rows'].get(uid)
+            target = rows[uid]
+            row = {**target, 'event_id': event_id}
+            by_uid, by_id = self._remote(base['calendar_id'], uid, old or row, pair=pairs.get(uid),
+                attempted_data=target['data'] if old and target['kind'] == 'class' else None)
+            verified = target if self.matches(by_uid, target['data']) else old
+            if (not verified or not self.matches(by_id, verified['data'])
+                    or not self.matches(by_uid, verified['data'])
+                    or by_uid.get('etag') != by_id.get('etag') or not by_uid.get('etag')
+                    or by_uid['etag'] != remotes[uid]['etag']
+                    or old and (old['event_id'] != event_id or old['kind'] != target['kind'])
+                    or verified is old and by_uid['etag'] != old['etag']):
+                raise PlanConflict(conflict)
+            saved = {**verified, 'event_id': event_id, 'etag': by_uid['etag']}
+            if not self._valid_saved_row(saved, uid):
+                raise PlanConflict(conflict)
+            if saved != old:
+                previous_rows[uid] = deepcopy(old)
+            checkpoint.published_plan['rows'][uid] = saved
+            if saved['kind'] == 'class':
+                state = self.app.classes.projection_state.get(uid)
+                if (state.get('calendar_id') not in (None, base['calendar_id'])
+                        or state.get('event_id') not in (None, event_id)
+                        or state.get('pending') not in (None, 'insert', 'update') or state.get('override')):
+                    raise PlanConflict(conflict)
+                class_rows[uid] = saved
+            elif verified is target:
+                block = target_blocks.get(uid)
+                if not block:
+                    raise PlanConflict(conflict)
+                expected = self.app.projector._event_data(block, candidate)
+                if encode({key: getattr(expected, key) for key in saved['data']}) != saved['data']:
+                    raise PlanConflict(conflict)
+                checkpoint_blocks[uid] = deepcopy(block)
+                checkpoint.calendar_event_ids[uid] = event_id
+
+        checkpoint.blocks = list(checkpoint_blocks.values())
+        history = checkpoint.published_plan.setdefault('recovery_history', {})
+        receipt = 'partial-update-' + digest(journal)
+        if receipt in history:
+            raise PlanConflict(conflict)
+        history[receipt] = {'kind': 'verified-partial-update', 'journal': deepcopy(journal),
+                            'previous_rows': previous_rows, 'previous_version': operation.version,
+                            'previous_signature': operation.content_hash, 'previous_archives': previous_archives}
+        checkpoint.published_plan['partial_checkpoint_review_required'] = True
+        checkpoint.version = candidate.version
+        checkpoint.published_plan['version'] = checkpoint.version
+        checkpoint.content_hash = ''  # Recalculate current inputs on the next preview.
+        checkpoint.pending_plan_update = {}
+        checkpoint.projection_pending = False
+        return checkpoint, class_rows
+
+    def preview_partial_checkpoint(self, operation, signature, now):
+        try:
+            checkpoint, _ = self._verified_partial_checkpoint(operation)
+        except Exception as error:
+            self.app.pending = None
+            detail = str(error) if isinstance(error, PlanConflict) else 'Сверка прерванной записи не завершена.'
+            return self.app.reply(detail + ' Старый журнал сохранён.')
+        token = uuid4().hex
+        self.app.pending = (token, now + timedelta(minutes=10), 'partial-checkpoint',
+                            (signature, digest(DraftOperationStore._serialize(checkpoint))), operation.id)
+        return self.app.reply('Расписание изменилось после частичной записи. '
+            f'Сверены прежние попытки записи: {len(operation.pending_plan_update["attempted"])}. '
+            'Сохрани результат сверки, чтобы рассчитать план по текущему расписанию. '
+            'События в Google Calendar останутся на своих местах.', [[
+                {'text': 'Сверить частичную запись', 'callback_data': 'pilot:apply:' + token},
+                {'text': 'Отмена', 'callback_data': 'pilot:cancel'}]])
+
+    def _personal_calendar_draft(self, operation, settings, now, events, busy, *, placement_cache=None,
+                                 placement_only=False):
+        base = operation.published_plan
+        horizon = settings.profile.planning_horizon_end(now)
+        zone = ZoneInfo(settings.profile.timezone)
+        decisions = base.get('manual_resolutions', {})
+        deleted = {uid for uid, decision in decisions.items() if decision['kind'] == 'deleted'}
+        preferences = base.get('replacement_preferences', {})
+        excluded = (deleted | set(preferences.get('excluded', ()))
+                    | (set(base.get('source_resolutions', ())) - base['rows'].keys()))
+        effective = [replace(event, start_time=event.start_time.astimezone(zone), end_time=event.end_time.astimezone(zone))
+                     for event in self.effective_events(base, events)
+                     if event.id not in excluded and event.end_time > now and event.start_time < horizon
+                     and event.state in {PersonalEventState.CONFIRMED, PersonalEventState.MOVED,
+                                         PersonalEventState.EXPECTED}
+                     and str(event.metadata.get('source_status', '')).casefold() != 'cancelled']
+        selected = [event for event in effective
+                    if event.state in {PersonalEventState.CONFIRMED, PersonalEventState.MOVED}
+                    and event.metadata.get('attendance_choice') is not False]
+        excluded.update(event.id for event in events if event.state in {
+            PersonalEventState.CANCELLED, PersonalEventState.POSSIBLY_CANCELLED, PersonalEventState.NEEDS_REVIEW}
+            or event.metadata.get('attendance_choice') is False
+            or str(event.metadata.get('source_status', '')).casefold() == 'cancelled'
+            or event.metadata.get('auto_preparation') is False)
+        lessons = self.learning_lessons(base, effective)
+        suppressed = (self.learning_sources(lessons) | excluded | set(operation.completed_source_event_ids)
+                      | self.app.learning.store.feedback_covered_sources())
+        estimates = self.app.learning.store.future_preparation_minutes(effective)
+        planner = AdaptivePreparationService(settings.profile, preparation_minutes=estimates)
+        fixed = [*CalendarAvailabilityService(self.app.adapter).hard_commitments(busy),
+                 *settings.sleep_commitments(now, horizon), *settings.routine_commitments(now, horizon, effective)]
+        campus = planner._university_commitments(effective, now, horizon)
+        pinned = []
+        pinned_sources = set(preferences.get('no_preparation', ())) | {base['rows'][uid]['data']['system_source_event_id']
+                          for uid in deleted | set(operation.manually_deleted_block_ids)
+                          if base['rows'].get(uid, {}).get('kind') == 'preparation'}
+        personal_blocks = {block.id: block for block in operation.blocks}
+        for uid, item in preferences.get('pinned', {}).items():
+            personal_blocks.setdefault(uid, DraftOperationStore._deserialize_block(item))
+        for block in personal_blocks.values():
+            uid, source = block.id, block.source_event_id
+            decision = decisions.get(uid, {})
+            if uid in deleted or uid in operation.manually_deleted_block_ids:
+                pinned_sources.add(source)
+                continue
+            if source in excluded:
+                continue
+            moved = decision.get('row') if decision.get('kind') == 'moved' else None
+            if moved is None and decision.get('kind') == 'moved':
+                moved = base['rows'].get(uid)
+            override = operation.manual_calendar_overrides.get(uid)
+            if moved:
+                data = decode(moved['data'])
+                start, end = data.dtstart, data.dtend
+            elif override:
+                start, end = datetime.fromisoformat(override['start']), datetime.fromisoformat(override['end'])
+            elif uid in preferences.get('pinned', {}) or uid.startswith(REMAINDER_PREFIX):
+                start, end = block.start, block.end
+            else:
+                continue
+            pinned_sources.add(source)
+            if end <= now or start >= horizon:
+                continue
+            start, end = start.astimezone(zone), end.astimezone(zone)
+            conflict = any(start < item.end and end > item.start for item in [*fixed, *campus])
+            pinned.append(replace(block, start=start, end=end, minutes=int((end - start).total_seconds() / 60),
+                                  manual_conflict=conflict))
+            fixed.append(FixedCommitment(id='retained:' + uid, title=block.title, start=start, end=end))
+
+        # A visible event is busy even if its title resembles a previous publication.
+        # The old journal never supplies a provider receipt in this path.
+        planning_start = now + timedelta(minutes=15)
+        candidate = planner.build_draft(effective, now=planning_start, fixed_commitments=fixed,
+                                        completed_source_event_ids=suppressed | pinned_sources,
+                                        placement_cache=placement_cache)
+        if placement_only:
+            return
+        candidate.omitted_preparations = deepcopy(operation.omitted_preparations)
+        candidate.blocks.extend(pinned)
+        assigned = (row for row in lessons if row['active'] and not row['completed']
+                    and row['homework_state'] == 'assigned' and row.get('due_at')
+                    and row.get('auto_preparation', True) and not row.get('attendance_opt_out'))
+        for lesson in sorted(assigned, key=lambda row: datetime.fromisoformat(row['due_at'])):
+            source = lesson.get('source_personal_id') or lesson['id']
+            if source in excluded | pinned_sources or datetime.fromisoformat(lesson['due_at']) > horizon:
+                continue
+            try:
+                blocks = plan_learning_preparations(SimpleNamespace(lessons=lambda: [lesson]), settings,
+                    planning_start, effective, fixed, existing_blocks=candidate.blocks)
+            except ValueError as error:
+                candidate.no_slot_reasons[source] = str(error)
+            else:
+                candidate.blocks.extend(blocks)
+        candidate.blocks = self.app.learning.enrich_blocks(candidate.blocks)
+        return candidate, selected
+
+    def preview_unavailable_calendar(self, operation, settings, now, events, busy, *, signature=None):
+        """Calculate a personal schedule without treating an unreachable Calendar as empty."""
+        self.app.pending = None
+        preferences = self._replacement_preferences(operation, self.app.classes.projection_state.rows)
+        personal = replace(operation, published_plan={**operation.published_plan, 'replacement_preferences': preferences})
+        candidate, selected = self._personal_calendar_draft(personal, settings, now, events, busy)
+        notice = ('План рассчитан по текущему расписанию и занятости в доступных календарях. '
+                  'Прежний календарь Google недоступен. Какие события успели записаться, проверить пока нельзя. '
+                  'Старый журнал сохранён. Для сверки и публикации восстанови доступ к прежнему календарю '
+                  'в подключённом Google-аккаунте и открой /update_schedule.')
+        if preferences['unresolved_preparations']:
+            notice += ' ' + _UNKNOWN_PREPARATION_NOTICE
+        response = self.app.plan_ui.render(candidate, selected, status=notice)
+        if notice not in response['text']:
+            # The normal renderer prioritizes unresolved preparation diagnostics.
+            response['text'] += '\n' + notice
+            self.app.plan_ui.view['summary'] = response['text']
+        if signature is not None and callable(getattr(self.app.adapter, 'create_replacement_calendar', None)):
+            token = uuid4().hex
+            receipt = {'signature': signature, 'operation': digest(DraftOperationStore._serialize(operation)),
+                       'projections': digest(self.app.classes.projection_state.rows)}
+            self.app.pending = (token, now + timedelta(minutes=10), 'replace-missing-calendar', receipt, operation.id)
+            response['text'] += ('\nМожно создать отдельный пустой календарь Google. '
+                                 'Старый журнал останется в архиве. Для записи занятий понадобится второе подтверждение.')
+            self.app.plan_ui.view['summary'] = response['text']
+            self.app.plan_ui.view['replacement'] = token
+            response['buttons'].insert(0, [{'text': 'Создать новый календарь', 'callback_data': 'pilot:apply:' + token}])
+        return response
+
+    def _replacement_preferences(self, operation, projections):
+        """Carry personal choices separately from Google receipts for the lost calendar."""
+        base, journal = operation.published_plan, operation.pending_plan_update
+        previous = base.get('replacement_preferences', {})
+        excluded = set(previous.get('excluded', [])) | (set(base.get('source_resolutions', [])) - base['rows'].keys())
+        excluded.update(uid for uid, item in base.get('recovery_history', {}).items()
+                        if uid not in base['rows'] and item.get('row', {}).get('kind') == 'class')
+        no_preparation = set(previous.get('no_preparation', []))
+        unresolved = set(previous.get('unresolved_preparations', []))
+        moves, pinned = deepcopy(previous.get('class_moves', {})), deepcopy(previous.get('pinned', {}))
+        ignored = set(operation.manually_deleted_block_ids)
+        if journal.get('kind') == 'delete':
+            ignored.update(journal['rows'])
+        ignored.update(uid for uid, decision in base.get('manual_resolutions', {}).items() if decision['kind'] == 'deleted')
+        blocks = {block.id: block for block in [*operation.previous_blocks, *operation.retired_blocks,
+                                                *operation.retained_blocks, *operation.blocks]}
+        active_block_ids = {block.id for block in operation.blocks}
+        for uid in ignored:
+            row = (base['rows'].get(uid) or base.get('recovery_history', {}).get(uid, {}).get('row')
+                   or journal.get('rows', {}).get(uid) or journal.get('removed', {}).get(uid) or {})
+            if row.get('kind') == 'preparation':
+                no_preparation.add(row['data']['system_source_event_id'])
+            elif uid in blocks:
+                no_preparation.add(blocks[uid].source_event_id)
+            elif uid in pinned:
+                no_preparation.add(pinned[uid]['source_event_id'])
+            elif uid in operation.manually_deleted_block_ids or uid.startswith(('prep:', 'learning-prep:', REMAINDER_PREFIX)):
+                try:
+                    lesson = self.app.learning.store.preparation_context(uid)['lesson']
+                except KeyError:
+                    # This legacy placement hash does not identify a lesson. It could
+                    # belong to an occurrence in the old publication, never to a new one.
+                    unresolved.add(uid)
+                    for rows in (base['rows'], journal.get('rows', {})):
+                        no_preparation.update(key if row['kind'] == 'class' else row['data']['system_source_event_id']
+                                              for key, row in rows.items())
+                    no_preparation.update(block.source_event_id for block in blocks.values())
+                else:
+                    no_preparation.add(lesson.get('source_personal_id') or lesson['id'])
+            else:
+                excluded.add(uid)
+            pinned.pop(uid, None)
+        for uid, projection in projections.items():
+            if (projection.get('calendar_id') != base['calendar_id']
+                    and not (projection.get('calendar_id') is None and uid in base['rows']
+                             and projection.get('event_id') == base['rows'][uid].get('event_id'))):
+                continue
+            if projection.get('override') in {'cancelled', 'deleted', 'moved'}:
+                if base.get('manual_resolutions', {}).get(uid, {}).get('kind') != 'moved':
+                    excluded.add(uid)  # An old checkpoint alone cannot prove the moved time.
+        for uid, decision in base.get('manual_resolutions', {}).items():
+            if decision['kind'] != 'moved' or uid in ignored:
+                continue
+            row = decision.get('row') or base['rows'][uid]
+            data = row['data']
+            if row['kind'] == 'class':
+                moves[uid] = [data['dtstart'], data['dtend']]
+            elif uid in blocks:
+                pinned[uid] = {**DraftOperationStore._serialize_block(blocks[uid]), 'start': data['dtstart'], 'end': data['dtend']}
+        for uid, block in blocks.items():
+            if uid in ignored or uid in pinned or uid not in active_block_ids:
+                continue
+            override = operation.manual_calendar_overrides.get(uid)
+            if override or uid.startswith(REMAINDER_PREFIX):
+                pinned[uid] = DraftOperationStore._serialize_block(block)
+                if override:
+                    pinned[uid].update(start=override['start'], end=override['end'])
+        return {'excluded': sorted(excluded), 'no_preparation': sorted(no_preparation),
+                'class_moves': moves, 'pinned': pinned, 'unresolved_preparations': sorted(unresolved)}
+
+    def confirm_calendar_replacement(self, pending):
+        """Create only the new collection. Publish its events through an ordinary later confirmation."""
+        from services.class_calendar_recovery import _save
+
+        self._require_access(pending)
+        _, _, _, proposal, operation_id = pending
+        path = self.app.directory / 'calendar-replacements.json'
+        try:
+            operation = self.app.operations.load(operation_id)
+            base = operation.published_plan
+            before = DraftOperationStore._serialize(operation)
+            state = self.app.classes.projection_state
+            _, _, _, signature, _ = self.app._source_only_inputs(allow_source_review=True, allow_replacement_review=True)
+            if (signature != proposal['signature'] or digest(before) != proposal['operation']
+                    or digest(state.rows) != proposal['projections']):
+                raise PlanConflict('Расписание, журнал или отметки занятий изменились. Открой новый /update_schedule.')
+            old = base['calendar_id']
+            if not old or self.app.adapter.calendar_is_accessible(old) is not False:
+                raise PlanConflict('Недоступность прежнего календаря больше не подтверждается. Открой /update_schedule.')
+            ledger = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version': 1, 'records': {}}
+            if ledger.get('version') != 1:
+                raise PlanConflict('Версия архива замены календаря неизвестна.')
+            key = digest([operation.id, old])
+            record = ledger['records'].get(key)
+            if record is None:
+                record = ledger['records'][key] = {'marker': uuid4().hex, 'operation_before': before,
+                    'projections_before': deepcopy(state.rows), 'creation_requested': False, 'new_id': None}
+                _save(path, ledger)
+            if record['operation_before'] != before:
+                raise PlanConflict('Операция отличается от архива начатой замены. Нужна проверка оператором.')
+            prior = record['projections_before']
+            # Remove only receipts proved to belong to this university binding. Preserve other calendars.
+            cleared = {uid: row for uid, row in prior.items() if row.get('calendar_id') != old
+                       and not (row.get('calendar_id') is None and uid in base['rows']
+                                and row.get('event_id') == base['rows'][uid].get('event_id'))}
+            if state.rows != prior and state.rows != cleared:
+                raise PlanConflict('Отметки занятий изменились после начала замены. Нужна повторная сверка.')
+            preferences = self._replacement_preferences(operation, prior)
+            if not record['new_id']:
+                allow_create = not record['creation_requested']
+                def before_create():
+                    record['creation_requested'] = True
+                    _save(path, ledger)
+                try:
+                    new_id = self.app.adapter.create_replacement_calendar('Personal University Schedule', record['marker'],
+                        allow_create=allow_create, before_create=before_create)
+                except Exception as error:
+                    from adapters.google_calendar_adapter import CalendarCreationRejected
+                    if not isinstance(error, CalendarCreationRejected) or not allow_create:
+                        raise
+                    # Only an explicit rejection of this POST proves the reservation is reusable.
+                    record['creation_requested'] = False
+                    _save(path, ledger)
+                    raise PlanConflict('Google отклонил создание календаря. Проверь доступ и повтори '
+                                       '/update_schedule для нового подтверждения.') from error
+                if not isinstance(new_id, str) or not new_id or new_id == old:
+                    raise PlanConflict('Google не подтвердил идентификатор нового календаря.')
+                record['new_id'] = new_id
+                _save(path, ledger)
+            new_id = record['new_id']
+            if new_id == old or self.app.adapter.calendar_is_accessible(new_id) is not True:
+                raise PlanConflict('Новый календарь пока недоступен. Повтори /update_schedule для сверки.')
+            active = DraftOperation(id=operation.id, version=operation.version + 1, blocks=[], status='confirmed',
+                calendar_id=new_id, calendar_ids={CalendarRoute.STUDY.value: new_id},
+                completed_source_event_ids=list(operation.completed_source_event_ids),
+                omitted_preparations=deepcopy(operation.omitted_preparations))
+            active.published_plan = {'version': active.version, 'calendar_id': new_id, 'rows': {},
+                'replacement_preferences': preferences, 'source_resolutions': sorted(preferences['excluded']),
+                'replacement_needs_publication': True, 'partial_checkpoint_review_required': True}
+            if state.rows != cleared:
+                state.rows = deepcopy(cleared)
+                try:
+                    state._save()
+                except BaseException:
+                    state.rows = deepcopy(prior)
+                    raise
+            self.app.operations.save(active)
+            return self.app.reply('Новый календарь готов. Старый журнал и отметки сохранены в архиве. '
+                                  'Для записи занятий и подготовок открой /update_schedule и подтверди план.',
+                                  [[{'text': 'Показать план', 'callback_data': 'main:plan'}]])
+        except Exception as error:
+            detail = str(error) if isinstance(error, PlanConflict) else 'Замена календаря не завершена. Повтори /update_schedule для сверки.'
+            return self.app.reply(detail + ' Занятия и подготовки не записаны.')
+
+    def confirm_partial_checkpoint(self, pending):
+        self._require_access(pending)
+        _, _, _, (expected_signature, expected_digest), operation_id = pending
+        try:
+            operation = self.app.operations.load(operation_id)
+            _, _, _, signature, _ = self.app._source_only_inputs(
+                allow_source_review=True, allow_replacement_review=True)
+            if not self._signature_matches(expected_signature, signature):
+                raise PlanConflict('Расписание снова изменилось. Открой новый предпросмотр.')
+            checkpoint, class_rows = self._verified_partial_checkpoint(operation)
+            if (digest(DraftOperationStore._serialize(checkpoint)) != expected_digest
+                    or self.app.operations.load(operation_id) != operation):
+                raise PlanConflict('Результат сверки изменился. Открой новый предпросмотр.')
+            # Persist verified class receipts first. A crash leaves the old
+            # operation journal in place and these exact local writes can repeat.
+            for uid, row in class_rows.items():
+                self.app.classes.projection_state.put(uid, pending=None, event_id=row['event_id'],
+                    calendar_id=checkpoint.published_plan['calendar_id'],
+                    start=row['data']['dtstart'], end=row['data']['dtend'])
+            self.app.operations.save(checkpoint)
+            return self.app.reply('Частичная запись сверена. Старый журнал сохранён. '
+                                  'Открой /update_schedule для нового плана. Google Calendar не изменён.')
+        except Exception as error:
+            detail = str(error) if isinstance(error, PlanConflict) else 'Проверка не завершена. Повтори /update_schedule.'
+            return self.app.reply(detail + ' Google Calendar не изменён.')
+
+    @preview_stage('plan_render')
+    def _replacement_plan_card(self, operation, payload, now, timezone, events, conflict=None):
+        candidate = DraftOperationStore._deserialize(payload['operation'])
+        selected = []
+        zone = ZoneInfo(timezone)
+        for event in events:
+            row = payload['rows'].get(event.id)
+            if row and row['kind'] == 'class':
+                data = decode(row['data'])
+                selected.append(replace(event, title=data.summary, start_time=data.dtstart.astimezone(zone),
+                                        end_time=data.dtend.astimezone(zone)))
+        selected.sort(key=lambda event: event.start_time)
+        token = None if conflict or not payload['rows'] else uuid4().hex
+        status = conflict or ('План для нового календаря готов. Проверь его по датам перед записью.'
+                              if token else 'В выбранном периоде нет занятий для записи.')
+        prefs = operation.published_plan.get('replacement_preferences', {})
+        if prefs.get('unresolved_preparations'):
+            status += ' ' + _UNKNOWN_PREPARATION_NOTICE
+        result = self.app.plan_ui.render(candidate, selected, status=status, approval=token)
+        if status not in result['text']:
+            result['text'] += '\n' + status
+            self.app.plan_ui.view['summary'] = result['text']
+        self.app.pending = ((token, now + timedelta(minutes=10), 'plan-update', payload, operation.id)
+                            if self.app.plan_ui.view['publishable'] else None)
+        return result
+
+    def preview(self, operation, settings, now, events, signature, busy, *, visible_calendars=(),
+                replacement_empty=None, identity_collection=None, placement_candidate=None):
         if operation.pending_plan_update.get('kind') == 'delete':
             return self.app.reply('Удаление ещё не завершено. Открой /review_missing; не очищай журналы.')
         started_moves = []
@@ -958,9 +1473,14 @@ class PublishedPlanUpdates:
                 f'{format_interval(old.dtstart, old.dtend, timezone)} → '
                 f'{format_interval(start, end, timezone)}. Новое время уже наступило.')
         try:
+            preview_reads = None
+            if not operation.pending_plan_update and callable(getattr(self.app.adapter, 'get_preview_event_pairs', None)):
+                # Each visible ID has already been read for this preview's availability check.
+                preview_reads = {item['id']: {} for item in visible_calendars if item.get('id')}
             if not operation.pending_plan_update and self._signature_matches(operation.content_hash, signature):
                 with preview_stage('calendar_plan_check'):
-                    self.validate(operation, preview=True, archived_etag_changes=archived_etag_changes)
+                    self.validate(operation, preview=True, preview_reads=preview_reads,
+                                  archived_etag_changes=archived_etag_changes, identity_collection=identity_collection)
                 notice = ''
                 if operation.omitted_preparations:
                     notice = (f'\nС твоего согласия пропущено подготовок с прошедшим сроком: '
@@ -976,19 +1496,43 @@ class PublishedPlanUpdates:
                     ]))
                 return self.app.reply('\n'.join(['Этот план уже опубликован. Изменений и повторных записей нет.' + notice,
                                                  *started_moves, *missing]))
-            preview_reads = {} if not operation.pending_plan_update and callable(
-                getattr(self.app.adapter, 'get_preview_event_pairs', None)) else None
             with preview_stage('build_plan'):
                 payload = deepcopy(operation.pending_plan_update) or self.build(
                     operation, settings, now, events, signature, busy, preview_reads=preview_reads,
-                    archived_etag_changes=archived_etag_changes)
+                    archived_etag_changes=archived_etag_changes, identity_collection=identity_collection,
+                    placement_candidate=placement_candidate)
             if not self._signature_matches(payload['signature'], signature):
-                raise PlanConflict('Данные изменились после частичной записи. Продолжение остановлено; нужен оператор.')
+                if operation.pending_plan_update:
+                    return self.preview_partial_checkpoint(operation, signature, now)
+                raise PlanConflict('Источник изменился во время расчёта. Открой новый предпросмотр.')
             with preview_stage('calendar_plan_check'):
+                base = operation.published_plan
+                empty_probe = getattr(self.app.adapter, 'calendar_is_empty_for_preview', None)
+                if (base.get('replacement_needs_publication') and not base['rows']
+                        and not operation.pending_plan_update and preview_reads is not None):
+                    if replacement_empty is None and callable(empty_probe):
+                        replacement_empty = empty_probe(base['calendar_id'])
+                    # One fresh empty collection (including deleted events) proves the
+                    # absence of every proposed UID. Approval obtains fresh exact reads.
+                    if replacement_empty is True:
+                        with preview_stage('calendar_empty_confirmed'):
+                            preview_reads[base['calendar_id']].update(
+                                ((uid, None), (None, None)) for uid in payload['rows'])
                 with preview_stage('calendar_attendance_restore_check'):
                     self.prepare_attendance_restores(operation, payload)
-                self.guard(operation, payload, now, busy, preview=True, preview_reads=preview_reads,
-                           archived_etag_changes=archived_etag_changes)
+                try:
+                    self.guard(operation, payload, now, busy, preview=True, preview_reads=preview_reads,
+                               archived_etag_changes=archived_etag_changes)
+                except CalendarBusyConflict as error:
+                    if not base.get('replacement_needs_publication'):
+                        raise
+                    reason = ('Время в плане пересекается с занятием по репетиторству.'
+                              if isinstance(error, TutoringBusyConflict)
+                              else 'Время в плане пересекается с событием в доступном календаре.')
+                    return self._replacement_plan_card(operation, payload, now, timezone, events,
+                        reason + ' Проверь расписание по датам и устрани пересечение перед публикацией.')
+            if base.get('replacement_needs_publication') and not operation.pending_plan_update:
+                return self._replacement_plan_card(operation, payload, now, timezone, events)
             if (not archived_etag_changes and operation.pending_plan_update
                     and operation.pending_plan_update != payload):
                 # A legacy interrupted insert may acquire exact restoration
@@ -1000,6 +1544,8 @@ class PublishedPlanUpdates:
             lines = [f"Обновление плана v{operation.version} → v{payload['operation']['version']} (пока без записи):",
                      f"Сохранены без изменений: завершённые — {phases.count('past')}, текущие — {phases.count('ongoing')}.",
                      *started_moves]
+            if operation.published_plan.get('replacement_preferences', {}).get('unresolved_preparations'):
+                lines.append(_UNKNOWN_PREPARATION_NOTICE)
             lines.extend(unplaced_preparation_lines(payload['operation'].get('no_slot_reasons', {}), payload['rows'],
                                                    settings.profile.timezone))
             if payload.get('retained_attendance_classes'):
@@ -1086,7 +1632,10 @@ class PublishedPlanUpdates:
         writing = False
         try:
             operation = self.app.operations.load(operation_id)
-            settings, now, events, signature, busy = self.app._inputs()
+            if operation.published_plan.get('replacement_needs_publication'):
+                settings, now, events, signature, busy = self.app._inputs(allow_source_review=True, allow_replacement_review=True)
+            else:
+                settings, now, events, signature, busy = self.app._inputs()
             if not self._signature_matches(payload['signature'], signature):
                 raise PlanConflict('Данные изменились после preview. Нужен новый preview; записи не было.')
             if operation.pending_plan_update and operation.pending_plan_update != payload:
@@ -1207,6 +1756,19 @@ class PublishedPlanUpdates:
             if operation.published_plan.get('projected_feedback_remainders'):
                 candidate.published_plan['projected_feedback_remainders'] = deepcopy(
                     operation.published_plan['projected_feedback_remainders'])
+            preferences = operation.published_plan.get('replacement_preferences')
+            if preferences is not None:
+                candidate.published_plan['replacement_preferences'] = deepcopy(preferences)
+                if operation.published_plan.get('replacement_needs_publication'):
+                    # Only now are there receipts for these protected moves in this collection.
+                    sources = {event.id: event for event in events}
+                    for uid in (preferences['class_moves'].keys() | preferences['pinned'].keys()) & final_rows.keys():
+                        decision = {'kind': 'moved', 'row': deepcopy(final_rows[uid])}
+                        if uid in sources and final_rows[uid]['kind'] == 'class':
+                            source = sources[uid]
+                            decision['source_identity'] = {'uid': source.university_event_uid,
+                                'start': source.start_time.isoformat(), 'end': source.end_time.isoformat()}
+                        candidate.published_plan['manual_resolutions'][uid] = decision
             candidate.pending_plan_update = {}
             self.app.operations.save(candidate)
             return self.app.reply(f'План v{candidate.version} обновлён и проверен. Повторный preview не выполняет запись.')
@@ -1393,17 +1955,32 @@ class PublishedPlanUpdates:
         calendar = base['calendar_id']
         if calendar not in {row['id'] for row in self.app.adapter.list_visible_calendars()}:
             raise PlanConflict('Опубликованный календарь недоступен.')
+        decisions = base.get('manual_resolutions', {})
+        manual_deletions = {uid for uid in base['rows'] if decisions.get(uid, {}).get('kind') == 'deleted'}
+        read_pairs = getattr(self.app.adapter, 'get_event_pairs', None)
+        pairs = None
+        if callable(read_pairs):
+            # Only deletions need both routes. Other published rows still get a fresh exact UID check.
+            needs_id = payload['rows'].keys() | manual_deletions
+            identities = {uid: row['event_id'] if uid in needs_id else None for uid, row in base['rows'].items()}
+            if any(not identities[uid] for uid in needs_id & identities.keys()):
+                raise PlanConflict('Нет сохранённого ID удаляемого события Calendar.')
+            pairs = read_pairs(calendar, identities)
+            if not isinstance(pairs, dict) or pairs.keys() != identities.keys():
+                raise PlanConflict('Calendar не подтвердил все записи для проверки удаления.')
         for uid, old in base['rows'].items():
-            remote = self.app.adapter.get_event_by_uid(calendar, uid, strict=True)
-            if base.get('manual_resolutions', {}).get(uid, {}).get('kind') == 'deleted':
-                _, by_id = self._remote(calendar, uid, old)
+            remote = (pairs[uid][0] if pairs is not None
+                      else self.app.adapter.get_event_by_uid(calendar, uid, strict=True))
+            if uid in manual_deletions:
+                _, by_id = self._remote(calendar, uid, old, pair=pairs[uid] if pairs is not None else None)
                 if not self.deleted(remote, old['event_id']) or not self.deleted(by_id, old['event_id']):
                     raise PlanConflict('Принятое удаление изменилось в Calendar; нужен /review_calendar.')
                 continue
             removed = uid in payload['rows']
             if removed:
                 # Both lookup routes must agree: never delete a replacement ID.
-                by_id = self.app.adapter.get_event_by_id(calendar, old['event_id'], strict=True)
+                by_id = pairs[uid][1] if pairs is not None else self.app.adapter.get_event_by_id(
+                    calendar, old['event_id'], strict=True)
                 absent = self.deleted(by_id, old['event_id'])
                 if self.deleted(remote, old['event_id']) and absent and uid in payload['attempted']:
                     continue
@@ -1667,7 +2244,9 @@ class PublishedPlanUpdates:
         previous = operation.pending_plan_update
         if previous and not previous.get('automatic_explicit'):
             return ''
-        settings, now, events, signature, busy = self.app._inputs(allow_source_review=True)
+        # The actual deletion revalidates the source outside the discovery wave.
+        with shared_tpu_observation(background=True):
+            settings, now, events, signature, busy = self.app._inputs(allow_source_review=True)
         classes, rows = self.deletion_targets(operation, events, explicit_only=True, now=now)
         if not rows and not previous:
             return ''
@@ -1763,6 +2342,9 @@ class PublishedPlanUpdates:
                 raise PlanConflict('Сначала опубликуй учебный план в Google Calendar.')
             return 'Материалы сохранены; Google обновится после первой публикации плана.'
         operation = operations[0]
+        if operation.published_plan.get('partial_checkpoint_review_required'):
+            raise PlanConflict('Сначала подтверди актуальный план через /update_schedule. '
+                               'После этого материалы синхронизируются с Google Calendar.')
         if homework_slot and (operation.projection_pending or operation.pending_plan_update):
             raise PlanConflict('Сначала заверши предыдущее обновление Google Calendar.')
         if operation.pending_plan_update and operation.pending_plan_update.get('kind') != 'learning':
@@ -2025,6 +2607,22 @@ class PublishedPlanUpdates:
             operation.projection_pending = True
             self.app.operations.save(operation)
 
+        edit_uid = payload.get('homework_edit', {}).get('block_id')
+        # A rejection can release this journal only before any uncertain or
+        # unrelated mutation. The attempt checkpoint is still saved before sending.
+        single_edit = (operation.projection_pending and edit_uid in base['rows']
+                       and not (payload['attempted'] or payload['applied'] or payload['removed']
+                                or operation.pending_calendar_writes)
+                       and base['rows'].keys() == payload['rows'].keys()
+                       and base['rows'][edit_uid]['kind'] == payload['rows'][edit_uid]['kind'] == 'preparation'
+                       and all(uid == edit_uid or row == base['rows'][uid] for uid, row in payload['rows'].items()))
+
+        def finish_unapplied_homework_edit():
+            operation.pending_plan_update, operation.projection_pending = {}, False
+            self.app.operations.save(operation)
+            raise PlanConflict('Изменение подготовки остановлено. Текущая длительность сохранена. '
+                               'Открой /review_calendar для проверки ручной правки.') from None
+
         def homework_edit_is_current(edit):
             lesson = next((row for row in self.learning_lessons(base, events)
                            if row['id'] == edit['lesson_id']), None)
@@ -2045,9 +2643,9 @@ class PublishedPlanUpdates:
                 return
             fresh_now = self.app.now()
             if not homework_edit_is_current(edit) or datetime.fromisoformat(edit['due_at']) <= fresh_now:
-                raise PlanConflict('ДЗ или его срок изменились. Незавершённый журнал сохранён для проверки.')
+                raise PlanConflict('ДЗ или его срок изменились. Незавершённый журнал сохранён для сверки оператором.')
             if decode(base['rows'][block_id]['data']).dtstart <= fresh_now:
-                raise PlanConflict('Исходное время подготовки уже наступило. Незавершённый журнал сохранён для проверки.')
+                raise PlanConflict('Исходное время подготовки уже наступило. Журнал сохранён для сверки оператором.')
 
         def validate(*, check_availability=False):
             feedback_token = payload.get('feedback_token')
@@ -2128,6 +2726,10 @@ class PublishedPlanUpdates:
                     pass
                 elif old:
                     if not self.matches(remote, old['data']) or not old.get('etag') or remote.get('etag') != old['etag']:
+                        if payload.get('homework_edit'):
+                            if not preview_only and single_edit and uid == edit_uid and not payload['attempted']:
+                                finish_unapplied_homework_edit()
+                            raise PlanConflict(_HOMEWORK_EDIT_NEEDS_OPERATOR)
                         raise PlanConflict('Ручное изменение Calendar сохранено. Открой /review_calendar.')
                 elif remote:
                     raise PlanConflict('Новая подготовка столкнулась с существующим UID.')
@@ -2170,7 +2772,8 @@ class PublishedPlanUpdates:
         if preview_only:
             token = uuid4().hex
             self.app.pending = (token, self.app.now() + timedelta(minutes=10), 'learning-resume', digest(payload))
-            lines = ['Сохранённое обновление материалов (Calendar пока не изменён):']
+            lines = (['Сохранённое изменение подготовки. Эта проверка не выполняет запись в Calendar.']
+                     if edit_uid else ['Сохранённое обновление материалов (Calendar пока не изменён):'])
             for uid, row in payload['rows'].items():
                 old = base['rows'].get(uid)
                 if old is None or row['data'] != old['data']:
@@ -2226,8 +2829,18 @@ class PublishedPlanUpdates:
             else:
                 block = next(item for item in candidate.blocks if item.id == uid)
                 self._require_access(background=True)
-                self.app.projector._write_verified(candidate, block, calendar, data, action, event_id,
-                                                  lambda target: None, expected_etag=etag, allow_insert_retry=False)
+                result = NotImplemented
+                if (single_edit and uid == edit_uid and action == 'update' and etag
+                        and callable(getattr(type(self.app.adapter), 'update_event_once', None))):
+                    try:
+                        result = self.app.adapter.update_event_once(calendar, event_id, data, expected_etag=etag)
+                    except CalendarUpdateRejected:
+                        finish_unapplied_homework_edit()
+                if result is NotImplemented:
+                    self.app.projector._write_verified(candidate, block, calendar, data, action, event_id,
+                                                      lambda target: None, expected_etag=etag, allow_insert_retry=False)
+                elif result != event_id:
+                    raise PlanConflict('Google Calendar не подтвердил ID подготовки. Журнал сохранён для сверки оператором.')
         remotes = validate()
         final = deepcopy(payload['rows'])
         for uid, row in final.items():

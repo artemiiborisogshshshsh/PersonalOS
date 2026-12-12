@@ -1,14 +1,15 @@
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from models import PersonalEventState, PersonalUniversityEvent
 from services.adaptive_preparation_service import (
     AdaptivePreparationService, CalendarRoute, DraftPlanSyncService,
     DraftCalendarProjector, DraftOperation, DraftPreparationBlock,
-    UserPlanningProfile, calendar_route_for,
+    PreparationPlacementCache, UserPlanningProfile, _PreparationBusyConstraint, calendar_route_for,
 )
 from services.draft_operation_store import DraftOperationStore
 from services.weekly_plan_service import CommitmentType, FixedCommitment
-from planning_engine import PlanningItem, PlanningItemType
+from planning_engine import PlanningItem, PlanningItemType, Schedule, TimeSlot
 from unittest.mock import Mock
 
 import pytest
@@ -22,6 +23,59 @@ def personal_event(session_type='practical'):
         state=PersonalEventState.CONFIRMED,
         metadata={'session_type': session_type},
     )
+
+
+def test_preparation_busy_constraint_preserves_open_boundaries():
+    beginning = datetime(2026, 9, 1, 10, tzinfo=timezone.utc)
+
+    def at(minutes):
+        return beginning + timedelta(minutes=minutes)
+
+    constraint = _PreparationBusyConstraint(((at(20), at(25)), (at(0), at(40)),
+                                             (at(50), at(53)), (at(40), at(45))))
+    item = PlanningItem('candidate', 'Preparation', '', PlanningItemType.PREPARATION_BLOCK)
+    schedule = Schedule()
+
+    assert constraint.evaluate(item, TimeSlot(at(-5), at(0)), schedule) == 0.0
+    assert constraint.evaluate(item, TimeSlot(at(25), at(30)), schedule) == float('-inf')
+    assert constraint.evaluate(item, TimeSlot(at(40), at(45)), schedule) == float('-inf')
+    assert constraint.evaluate(item, TimeSlot(at(45), at(50)), schedule) == 0.0
+    assert constraint.evaluate(item, TimeSlot(at(51), at(54)), schedule) == float('-inf')
+    item.flexible = False
+    assert constraint.evaluate(item, TimeSlot(at(51), at(54)), schedule) == 0.0
+
+
+@pytest.mark.parametrize('season', ('spring', 'fall'))
+def test_preparation_busy_constraint_preserves_datetime_comparisons_across_dst(season):
+    new_york = ZoneInfo('America/New_York')
+    if season == 'spring':
+        def wall(hour, minute):
+            return datetime(2026, 3, 8, hour, minute, tzinfo=new_york)
+
+        local = wall(1, 15), wall(2, 15)
+        busy_utc = tuple(value.astimezone(timezone.utc) for value in local)
+        overlap = wall(3, 0), wall(3, 15)
+        free = wall(3, 15), wall(3, 30)
+    else:
+        def wall(hour, minute, fold=0):
+            return datetime(2026, 11, 1, hour, minute, tzinfo=new_york, fold=fold)
+
+        local = wall(0, 0), wall(1, 0, fold=1)
+        busy_utc = (datetime(2026, 11, 1, 4, 15, tzinfo=timezone.utc),
+                    datetime(2026, 11, 1, 5, 15, tzinfo=timezone.utc))
+        overlap = wall(1, 0), wall(1, 15)
+        free = wall(1, 0, fold=1), wall(1, 15, fold=1)
+
+    constraint = _PreparationBusyConstraint((local, busy_utc))
+    item = PlanningItem('candidate', 'Preparation', '', PlanningItemType.PREPARATION_BLOCK)
+    schedule = Schedule()
+    for zone in (new_york, timezone.utc):
+        assert constraint.evaluate(
+            item, TimeSlot(*(value.astimezone(zone) for value in overlap)), schedule,
+        ) == float('-inf')
+        assert constraint.evaluate(
+            item, TimeSlot(*(value.astimezone(zone) for value in free)), schedule,
+        ) == 0.0
 
 
 def test_saturday_preference_is_found_from_a_weekday():
@@ -48,6 +102,31 @@ def test_draft_uses_weekly_0600_window_and_user_durations():
     assert datetime(2026, 9, 3, 6) <= draft.blocks[0].start
     assert draft.blocks[0].end <= datetime(2026, 9, 10, 6)
     assert draft.blocks[0].start.minute % 5 == 0
+
+
+def test_placement_cache_tracks_an_off_minute_grid_boundary(monkeypatch):
+    planner = AdaptivePreparationService()
+    cache = PreparationPlacementCache()
+    place_items = Mock(wraps=planner._place_items)
+    monkeypatch.setattr(planner, '_place_items', place_items)
+    event = personal_event()
+    event.start_time = datetime(2026, 9, 14, 12)
+    event.end_time = event.start_time + timedelta(hours=1)
+    boundary = datetime(2026, 9, 8, 9, 0, 10)
+    commitment = FixedCommitment('busy', 'Meeting', boundary - timedelta(minutes=45), boundary)
+    tick = timedelta(microseconds=1)
+
+    def build(now, placement_cache=cache):
+        return planner.build_draft([event], now=now, fixed_commitments=[commitment],
+                                   placement_cache=placement_cache)
+
+    before = build(boundary - tick)
+    assert build(boundary).blocks == before.blocks
+    assert place_items.call_count == 1
+    after = build(boundary + tick)
+    assert place_items.call_count == 2
+    uncached = build(boundary + tick, placement_cache=None)
+    assert after.blocks == uncached.blocks and after.no_slot_reasons == uncached.no_slot_reasons
 
 
 def test_accepted_duration_targets_one_eligible_occurrence():
@@ -707,6 +786,30 @@ def test_explicit_sleep_replaces_default_bedtime_without_mutating_supplied_engin
     assert len(operation.blocks) == 0
     assert len(operation.no_slot_reasons) == 1
     assert engine.constraints == original
+
+
+def test_placement_cache_tracks_sleep_mode_outside_the_placement_window():
+    planner = AdaptivePreparationService()
+    cache = PreparationPlacementCache()
+    event = personal_event()
+    now = event.start_time.replace(hour=4, minute=45)
+    sleep_start = now.replace(hour=23, minute=0)
+    later_sleep = FixedCommitment('later-sleep', 'Сон', sleep_start,
+                                  sleep_start + timedelta(hours=7), CommitmentType.SLEEP)
+
+    default_sleep = planner.build_draft([event], now=now, placement_cache=cache)
+    assert not default_sleep.blocks
+
+    fresh = planner.build_draft([event], now=now, fixed_commitments=[later_sleep])
+    placed, = fresh.blocks
+    assert placed.end <= event.start_time.replace(hour=6)
+    cached = planner.build_draft([event], now=now, fixed_commitments=[later_sleep], placement_cache=cache)
+    assert cached.blocks == fresh.blocks
+    assert cached.no_slot_reasons == fresh.no_slot_reasons
+
+    restored = planner.build_draft([event], now=now, placement_cache=cache)
+    assert restored.blocks == default_sleep.blocks
+    assert restored.no_slot_reasons == default_sleep.no_slot_reasons
 
 
 def _fragmented_evening_case(*, end_hour=21, end_minute=30, centered=True):

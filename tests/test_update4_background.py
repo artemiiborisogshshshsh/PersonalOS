@@ -36,6 +36,42 @@ def queue_notice(app, text):
     app.learning._save(state)
 
 
+def test_learning_queue_waits_for_manual_plan_approval_after_partial_checkpoint(tmp_path, monkeypatch):
+    from tests.test_closed_beta_runtime import confirmation
+
+    app, calendar, content, _ = setup(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    operation.published_plan['partial_checkpoint_review_required'] = True
+    app.operations.save(operation)
+    app.learning.refresh()
+    lesson = app.learning.store.lessons()[0]
+    app.learning.store.add_material(lesson['id'], 'Отложенный конспект', kind='note')
+    state = app.learning._state()
+    state['sync_pending'] = True
+    app.learning._save(state)
+    before = list(calendar.writes)
+    revision = app.learning.store.calendar_revision()
+    sync = Mock(wraps=app.sync_learning)
+    connected = Mock(wraps=app._connected)
+    monkeypatch.setattr(app, 'sync_learning', sync)
+    monkeypatch.setattr(app, '_connected', connected)
+    set_hours(app, 12)
+
+    tick_at(app, NOW, sender())
+
+    assert sync.call_count == 2
+    connected.assert_not_called()
+    assert calendar.writes == before and app.operations.load(operation.id) == operation
+    assert app.learning._state()['sync_pending'] and app.learning.store.has_pending_calendar_sync()
+    assert app.learning.store.calendar_revision() == revision
+    move(content)
+    button = confirmation(app.handle_text('101', '/update_schedule'))
+    assert 'обновлён и проверен' in app.handle_callback('101', button)['text']
+    tick_at(app, NOW, sender())
+    assert not app.learning._state()['sync_pending']
+    assert not app.learning.store.has_pending_calendar_sync()
+
+
 def test_source_updates_during_sleep_and_notice_delivers_after_restart(tmp_path):
     app, calendar, content, factory = setup(tmp_path)
     move(content)
@@ -231,17 +267,21 @@ def test_stable_conflict_completes_current_slot(tmp_path):
     assert calendar.writes == writes
 
 
-def test_wrapped_calendar_probe_failure_keeps_slot_due(tmp_path):
+def test_unlisted_calendar_probe_failure_keeps_slot_due(tmp_path, monkeypatch):
     app, calendar, _, _ = setup(tmp_path)
     set_hours(app, 12)
     calendar.calendar_is_accessible = Mock(side_effect=TimeoutError)
     current = NOW.replace(hour=12)
     send = sender()
-    tick_at(app, current, send)
+    # A saved calendar missing from the availability read still needs its own probe.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(calendar, 'list_visible_calendars', lambda: [])
+        tick_at(app, current, send)
     assert RuntimeSchedule(app.directory / 'runtime_schedule.json', (12,)).due_hours(current) == [12]
     assert app.learning._state()['source_update_incidents'][0]['diagnostic'] == 'TimeoutError'
-    calendar.calendar_is_accessible = Mock(return_value=True)
+    assert calendar.calendar_is_accessible.call_count == 1
     tick_at(app, current + timedelta(minutes=5), send)
+    assert calendar.calendar_is_accessible.call_count == 1
     assert RuntimeSchedule(app.directory / 'runtime_schedule.json', (12,)).due_hours(current) == []
 
 

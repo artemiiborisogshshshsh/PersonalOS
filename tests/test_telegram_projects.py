@@ -1,7 +1,10 @@
 from datetime import timedelta
 import re
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from services.invited_beta_runtime import InvitedBot
+from services.tpu_preview_cache import is_tpu_display_observation
 from services.tutoring_service import TutoringMode, TutoringSession
 from services.user_project_store import UserProjectStore
 from services.user_tutoring_store import UserTutoringStore
@@ -97,6 +100,26 @@ def test_tutoring_acceptance_rechecks_calendar_and_retry_has_no_duplicates(tmp_p
     assert not calendar.writes
 
 
+def test_unified_plan_reuses_tpu_observation_only_for_display(tmp_path, monkeypatch):
+    calendar = PersonalCalendar()
+    app = application(tmp_path, calendar)
+    onboard(app)
+    read_source = app._source_only_inputs
+    observation_modes = []
+
+    def observe_source(*args, **kwargs):
+        observation_modes.append(is_tpu_display_observation())
+        return read_source(*args, **kwargs)
+
+    monkeypatch.setattr(app, '_source_only_inputs', observe_source)
+    assert 'Черновик недели' in app.handle_text('101', '/unified_plan')['text']
+    assert 'Черновик недели' in app.handle_callback('101', 'projects:plan')['text']
+    token = add_button(app.handle_text('101', '/tutoring Лена | завтра в 17:00 | 45 | 0'))
+    assert 'Занятие добавлено' in app.handle_callback('101', token)['text']
+    assert observation_modes == [True, True, False, False]
+    assert not calendar.writes
+
+
 def test_saved_tutoring_blocks_ordinary_study_preview_and_personal_create(tmp_path):
     calendar = PersonalCalendar()
     app = application(tmp_path, calendar)
@@ -126,3 +149,78 @@ def test_published_academic_busy_time_and_commute_block_tutoring(tmp_path):
     assert 'projects:save:' not in str(draft['buttons'])
     assert 'ОС (ЛК)' in app.handle_text('101', '/unified_plan')['text']
     assert calendar.writes == before
+
+
+def test_hidden_published_preparation_blocks_tutoring_and_unified_plan(tmp_path):
+    app, calendar, _, _ = published_plan(tmp_path)
+    operation = next(iter(app.operations.load_all().values()))
+    bound_id = operation.published_plan['calendar_id']
+    prep = next(row for row in operation.published_plan['rows'].values() if row['kind'] == 'preparation')
+    calendar.list_visible_calendars = Mock(return_value=[{'id': 'primary'}])
+    calendar.calendar_is_accessible = Mock(return_value=True)
+    calendar.list_events_in_calendar = Mock(wraps=calendar.list_events_in_calendar)
+    writes = list(calendar.writes)
+
+    def assert_one_busy_read():
+        calendar.list_visible_calendars.assert_called_once_with()
+        calendar.calendar_is_accessible.assert_called_once_with(bound_id)
+        assert [request.args[0] for request in calendar.list_events_in_calendar.call_args_list] == [
+            'primary', bound_id,
+        ]
+        calendar.list_visible_calendars.reset_mock()
+        calendar.calendar_is_accessible.reset_mock()
+        calendar.list_events_in_calendar.reset_mock()
+
+    command = '/tutoring Лена | завтра в 17:00 | 45 | 0'
+    token = add_button(app.handle_text('101', command))
+    assert_one_busy_read()
+
+    start = NOW.replace(day=23, hour=17)
+    calendar.remote[bound_id, prep['event_id']].update(
+        summary='Подготовка в скрытом календаре',
+        start={'dateTime': start.isoformat()},
+        end={'dateTime': (start + timedelta(minutes=45)).isoformat()},
+    )
+    assert 'Занятость изменилась' in app.handle_callback('101', token)['text']
+    assert_one_busy_read()
+
+    rejected = app.handle_text('101', command)
+    assert 'пересекается' in rejected['text'] and 'projects:save:' not in str(rejected['buttons'])
+    assert_one_busy_read()
+
+    assert 'Подготовка в скрытом календаре' in app.handle_text('101', '/unified_plan')['text']
+    assert_one_busy_read()
+
+    calendar.calendar_is_accessible.return_value = None
+    assert 'Не удалось проверить занятость' in app.handle_text('101', command)['text']
+    calendar.calendar_is_accessible.assert_called_once_with(bound_id)
+    calendar.list_events_in_calendar.assert_not_called()
+    assert not app.projects.tutoring.load() and calendar.writes == writes
+
+
+def test_projects_and_tutoring_are_isolated_between_users(tmp_path):
+    first, first_calendar, _, factory = published_plan(tmp_path)
+    second_calendar = PersonalCalendar()
+    second = factory(tmp_path / 'other-account', '202', second_calendar)
+    onboard(SimpleNamespace(
+        handle_text=lambda _, text: second.handle_text('202', text),
+        handle_callback=lambda _, data: second.handle_callback('202', data),
+    ))
+
+    project_code = code(first.handle_text('101', '/project Курсовая первого'))
+    assert 'Проектов пока нет' in second.handle_text('202', '/projects')['text']
+    foreign_task = second.handle_text('202', f'/project_task {project_code} | Чужая задача | 45')
+    assert 'Активный проект с таким кодом не найден' in foreign_task['text']
+    assert not second.projects.store.load()[1]
+
+    writes = list(first_calendar.writes)
+    first_token = add_button(first.handle_text('101', '/tutoring Лена | завтра в 17:00 | 45 | 0'))
+    assert 'устарел' in second.handle_callback('202', first_token)['text']
+    assert 'Занятие добавлено' in first.handle_callback('101', first_token)['text']
+    assert 'Репетиторство: Лена' in first.handle_text('101', '/unified_plan')['text']
+    assert 'Репетиторство: Лена' not in second.handle_text('202', '/unified_plan')['text']
+    second_token = add_button(second.handle_text('202', '/tutoring Саша | завтра в 17:00 | 45 | 0'))
+    assert 'Занятие добавлено' in second.handle_callback('202', second_token)['text']
+    assert [lesson.student for lesson in first.projects.tutoring.load()] == ['Лена']
+    assert [lesson.student for lesson in second.projects.tutoring.load()] == ['Саша']
+    assert first_calendar.writes == writes and not second_calendar.writes

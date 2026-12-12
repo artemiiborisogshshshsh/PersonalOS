@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any, Iterable
 import json
 import os
+import stat
 
 from models import (
     AttendanceConfidence,
@@ -23,6 +24,7 @@ from models import (
     UniversityEvent,
     UniversityEventStatus,
 )
+from services.preview_timing import preview_stage, record_stage
 from services.attendance_service import AttendanceRuleService, UniversityEventChangeType
 from services.attendance_preferences import AttendancePreferenceStore, course_name, lab_slot_key
 
@@ -30,10 +32,19 @@ from services.attendance_preferences import AttendancePreferenceStore, course_na
 @dataclass(frozen=True)
 class UniversityReconciliationResult:
     changed: bool
+    source_events: list[UniversityEvent]
     personal_events: list[PersonalUniversityEvent]
     review_events: list[PersonalUniversityEvent]
     created_count: int
     affected_count: int
+
+
+@dataclass(frozen=True)
+class PreparedUniversityReconciliation:
+    result: UniversityReconciliationResult
+    payload: str
+    snapshot_revision: tuple[int, ...] | None = None
+    identical: bool = False
 
 
 class ProtectedHistoryConflict(ValueError):
@@ -51,13 +62,18 @@ class UniversitySnapshotStore:
     def personal_events(self) -> list[PersonalUniversityEvent]:
         return self._load()["personal_events"]
 
-    def personal_events_with_preferences(self, preferences: AttendancePreferenceStore, events=None):
+    def personal_events_with_preferences(self, preferences: AttendancePreferenceStore, events=None, *, source_events=None):
         """Read current settings without rewriting frozen source or lesson history."""
-        state = self._load()
-        by_uid = {item.uid: item for item in state['source_events']}
+        if events is None or source_events is None:
+            state = self._load()
+            if events is None:
+                events = state['personal_events']
+            if source_events is None:
+                source_events = state['source_events']
+        by_uid = {item.uid: item for item in source_events}
         event_types = {'lecture': EventType.LECTURE, 'practical': EventType.PRACTICAL, 'lab': EventType.LAB}
         projected = []
-        for event in state['personal_events'] if events is None else events:
+        for event in events:
             source = by_uid.get(event.university_event_uid)
             preference = preferences.subjects.get(course_name(source or event.title))
             if preference is None:
@@ -106,6 +122,7 @@ class UniversitySnapshotStore:
                        identity_namespace=state.get('identity_namespace'))
         return personal_events
 
+    @preview_stage('snapshot_reconcile')
     def reconcile(
         self,
         verified_events: Iterable[UniversityEvent],
@@ -115,12 +132,49 @@ class UniversitySnapshotStore:
         identity_namespace: str | None = None,
         published_personal_ids: Iterable[str] = (),
         moved_lab_origins: dict[str, tuple[str, str, str]] | None = None,
+        *, loaded_state=None,
     ) -> UniversityReconciliationResult:
         """Apply a verified source snapshot without mutating the source.
 
         The caller must validate/download the ICS before this method.  An
         exception before ``_save`` leaves the previous snapshot intact.
         """
+        result, identity_aliases = self._reconcile(
+            verified_events, attendance_service, required_horizon, protected_personal_ids,
+            identity_namespace, published_personal_ids, moved_lab_origins, loaded_state,
+        )
+        self._save(result.source_events, result.personal_events, identity_namespace=identity_namespace,
+                   identity_aliases=identity_aliases, loaded_state=loaded_state)
+        return result
+
+    def prepare_reconciliation(self, events, attendance_service, *, identity_namespace, loaded_state=None, **options):
+        """Compute and encode a candidate in memory. The caller must verify it before saving."""
+        result, identity_aliases = self._reconcile(events, attendance_service,
+            identity_namespace=identity_namespace, loaded_state=loaded_state, **options)
+        payload = self._encode(result.source_events, result.personal_events, identity_namespace, identity_aliases)
+        revision = loaded_state.get('persisted_revision') if loaded_state is not None else None
+        return PreparedUniversityReconciliation(result, payload, revision,
+                                                 self._identical_revision(payload, loaded_state) is not None)
+
+    def save_reconciliation(self, candidate: PreparedUniversityReconciliation) -> UniversityReconciliationResult | None:
+        """Return no result if the candidate's snapshot was replaced before commit."""
+        current = None
+        if candidate.snapshot_revision is not None:
+            try:
+                current = self.path.lstat()
+                observed = self.path.stat() if stat.S_ISLNK(current.st_mode) else current
+            except OSError:
+                return None
+            if self._file_revision(observed) != candidate.snapshot_revision:
+                return None
+        if not (candidate.identical and self._skip_identical_write(candidate.snapshot_revision, current)):
+            self._write(candidate.payload)
+        return candidate.result
+
+    def _reconcile(
+        self, verified_events, attendance_service, required_horizon=None, protected_personal_ids=(),
+        identity_namespace=None, published_personal_ids=(), moved_lab_origins=None, loaded_state=None,
+    ):
         new_events = list(verified_events)
         if not new_events:
             raise ValueError("A verified university snapshot must contain events")
@@ -145,7 +199,7 @@ class UniversitySnapshotStore:
                     "University source snapshot does not cover the requested planning horizon"
                 )
 
-        state = self._load()
+        state = self._load() if loaded_state is None else loaded_state
         old_events = state["source_events"]
         identity_aliases = state["identity_aliases"]
         published_ids = set(published_personal_ids)
@@ -306,8 +360,6 @@ class UniversitySnapshotStore:
 
         changed = self._snapshot_payload(old_events) != self._snapshot_payload(new_events)
         personal_events.extend(preserved)
-        self._save(new_events, personal_events, identity_namespace=identity_namespace,
-                   identity_aliases=identity_aliases)
         review_events = [
             event for event in personal_events
             if event.state in {
@@ -317,11 +369,12 @@ class UniversitySnapshotStore:
         ]
         return UniversityReconciliationResult(
             changed=changed,
+            source_events=new_events,
             personal_events=list(personal_events),
             review_events=review_events,
             created_count=len(created),
             affected_count=len(outcome["affected"]) + restored_count,
-        )
+        ), identity_aliases
 
     def accept_replacement(
         self, personal_event_id: str, candidate_uid: str,
@@ -468,11 +521,14 @@ class UniversitySnapshotStore:
                     personal.id = personal_id
                     personal.university_event_uid = source_event.uid
 
-    def _load(self) -> dict[str, Any]:
+    def _load(self, *, capture_payload=False) -> dict[str, Any]:
         if not self.path.exists():
             return {"source_events": [], "personal_events": [], "identity_namespace": None,
                     "identity_aliases": {}}
-        payload = json.loads(self.path.read_text(encoding="utf-8"))
+        with self.path.open('rb') as current:
+            revision = self._file_revision(os.fstat(current.fileno())) if capture_payload else None
+            contents = current.read()
+        payload = json.loads(contents.decode('utf-8'))
         if payload.get("version") != self.VERSION:
             raise ValueError("Unsupported university snapshot storage version")
         return {
@@ -484,6 +540,7 @@ class UniversitySnapshotStore:
             "identity_aliases": self._validated_identity_aliases(
                 payload.get('identity_aliases', {})
             ),
+            **({'persisted_bytes': contents, 'persisted_revision': revision} if capture_payload else {}),
         }
 
     def _save(
@@ -492,10 +549,40 @@ class UniversitySnapshotStore:
         personal_events: Iterable[PersonalUniversityEvent],
         *, identity_namespace: str | None = None,
         identity_aliases: dict[str, dict[str, dict[str, str]]] | None = None,
+        loaded_state=None,
     ) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         if identity_aliases is None:
             identity_aliases = self._load().get('identity_aliases', {}) if self.path.exists() else {}
+        payload = self._encode(source_events, personal_events, identity_namespace, identity_aliases)
+        if not self._skip_identical_write(self._identical_revision(payload, loaded_state)):
+            self._write(payload)
+
+    @staticmethod
+    def _identical_revision(payload, state):
+        if state is not None and 'persisted_bytes' in state and payload.encode('utf-8') == state['persisted_bytes']:
+            return state['persisted_revision']
+        return None
+
+    @staticmethod
+    def _file_revision(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _skip_identical_write(self, revision, current=None):
+        if revision is None:
+            return False
+        if current is None:
+            try:
+                current = self.path.lstat()
+            except OSError:
+                return False
+        if (not stat.S_ISREG(current.st_mode) or stat.S_IMODE(current.st_mode) != 0o600
+                or current.st_nlink != 1 or current.st_uid != os.geteuid()
+                or self._file_revision(current) != revision):
+            return False
+        record_stage('snapshot_write_skipped', 0)
+        return True
+
+    def _encode(self, source_events, personal_events, identity_namespace, identity_aliases):
         payload = {
             "version": self.VERSION,
             "source_events": [self._source_to_dict(event) for event in source_events],
@@ -503,13 +590,17 @@ class UniversitySnapshotStore:
             "identity_namespace": identity_namespace,
             "identity_aliases": identity_aliases,
         }
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def _write(self, payload: str) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary: Path | None = None
         try:
             with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent, delete=False,
+                mode="w", encoding="utf-8", newline='', dir=self.path.parent, delete=False,
                 prefix=f".{self.path.name}.", suffix=".tmp",
             ) as output:
-                json.dump(payload, output, ensure_ascii=False, sort_keys=True)
+                output.write(payload)
                 temporary = Path(output.name)
             os.replace(temporary, self.path)
         finally:

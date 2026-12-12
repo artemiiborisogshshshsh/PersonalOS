@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 
-from adapters.google_calendar_adapter import GoogleCalendarAdapter
+from adapters.google_calendar_adapter import CalendarCreationRejected, GoogleCalendarAdapter
 from googleapiclient.errors import HttpError
 from httplib2 import Response
 
@@ -458,3 +458,150 @@ def test_replacement_records_creation_only_after_successful_read_preflight():
     adapter.service.calendars.return_value.insert.return_value.execute.return_value = {'id': 'new'}
     assert adapter.replacement_calendar('old', 'Study', allow_create=True, before_create=before_create) == 'new'
     before_create.assert_called_once()
+
+
+@pytest.mark.parametrize(('page', 'empty'), [
+    ({'kind': 'calendar#events'}, True),
+    ({'kind': 'calendar#events', 'items': []}, True),
+    ({'kind': 'calendar#events', 'items': [{'id': 'deleted'}]}, False),
+    ({'kind': 'calendar#events', 'nextPageToken': 'more', 'items': []}, False),
+    ({'kind': 'calendar#events', 'nextPageToken': None}, False),
+    ({'kind': 'calendar#events', 'items': None}, False),
+    ({'kind': 'calendar#calendarList', 'items': []}, False),
+    ({'items': []}, False), (None, False),
+])
+def test_preview_proves_empty_calendar_only_from_complete_collection(page, empty):
+    adapter = GoogleCalendarAdapter()
+    adapter.service = Mock()
+    listing = adapter.service.events.return_value.list
+    listing.return_value.execute.return_value = page
+    assert adapter.calendar_is_empty_for_preview('replacement') is empty
+    listing.assert_called_once_with(calendarId='replacement', maxResults=1, showDeleted=True,
+                                    fields='kind,nextPageToken,items(id)')
+    listing.return_value.execute.assert_called_once_with()
+
+
+def test_empty_calendar_preview_reads_again_and_propagates_google_failure():
+    adapter = GoogleCalendarAdapter()
+    adapter.service = Mock()
+    listing = adapter.service.events.return_value.list.return_value.execute
+    listing.side_effect = [{'kind': 'calendar#events'}, HttpError(Response({'status': '404'}), b'{}')]
+    assert adapter.calendar_is_empty_for_preview('replacement')
+    with pytest.raises(HttpError):
+        adapter.calendar_is_empty_for_preview('replacement')
+    assert listing.call_count == 2
+
+
+def test_marked_replacement_recovers_lost_create_response_on_hidden_later_page():
+    adapter = GoogleCalendarAdapter()
+    adapter.service = Mock()
+    listing = adapter.service.calendarList.return_value.list
+    insert = adapter.service.calendars.return_value.insert
+    before_create = Mock()
+    unmarked = {'summary': 'Study', 'id': 'unrelated', 'accessRole': 'owner'}
+    listing.return_value.execute.return_value = {'items': [unmarked]}
+    insert.return_value.execute.side_effect = TimeoutError('response lost')
+    with pytest.raises(TimeoutError):
+        adapter.create_replacement_calendar('Study', 'run-1', allow_create=True, before_create=before_create)
+    description = insert.call_args.kwargs['body']['description']
+    marked = {'id': 'created', 'summary': 'Renamed', 'hidden': True, 'accessRole': 'owner',
+              'description': description}
+    listing.return_value.execute.side_effect = [
+        {'items': [unmarked], 'nextPageToken': 'more'}, {'items': [marked]}, {'items': [marked]},
+    ]
+    assert adapter.create_replacement_calendar('Study', 'run-1', allow_create=False) == 'created'
+    with pytest.raises(RuntimeError, match='unknown'):
+        adapter.create_replacement_calendar('Study', 'run-2', allow_create=False)
+    assert [call.kwargs['pageToken'] for call in listing.call_args_list] == [None, None, 'more', None]
+    assert all(call.kwargs['showHidden'] for call in listing.call_args_list)
+    before_create.assert_called_once_with()
+    insert.return_value.execute.assert_called_once_with(num_retries=0)
+    adapter.service.events.assert_not_called()
+
+
+@pytest.mark.parametrize('conflicting', [
+    {'id': 'other', 'accessRole': 'owner'}, {'id': 'old', 'accessRole': 'writer'},
+    {'id': 'old', 'accessRole': 'owner', 'primary': True}, {'accessRole': 'owner'},
+])
+def test_marked_replacement_requires_one_owned_secondary_calendar(conflicting):
+    adapter = GoogleCalendarAdapter()
+    adapter.service = Mock()
+    description = 'PersonalOS plan recovery: run'
+    adapter.service.calendarList.return_value.list.return_value.execute.side_effect = [
+        {'items': [{'id': 'old', 'description': description, 'accessRole': 'owner'}], 'nextPageToken': 'more'},
+        {'items': [dict(conflicting, description=description)]},
+    ]
+    before_create = Mock()
+    with pytest.raises(RuntimeError):
+        adapter.create_replacement_calendar('Plan', 'run', allow_create=True, before_create=before_create)
+    before_create.assert_not_called()
+    adapter.service.calendars.assert_not_called()
+
+
+@pytest.mark.parametrize('error', [TimeoutError(), *(HttpError(Response({'status': str(status)}), b'{}')
+                                                    for status in (400, 401, 403, 429, 503))])
+def test_marked_replacement_requires_complete_lookup_before_journaling(error):
+    adapter = GoogleCalendarAdapter()
+    adapter.service = Mock()
+    listing = adapter.service.calendarList.return_value.list.return_value.execute
+    listing.side_effect = [{'nextPageToken': 'more'}, error]
+    before_create = Mock()
+    with pytest.raises(type(error)) as raised:
+        adapter.create_replacement_calendar('Study', 'run', allow_create=True, before_create=before_create)
+    assert raised.value is error
+    before_create.assert_not_called()
+    adapter.service.calendars.assert_not_called()
+
+
+def test_marked_replacement_never_sends_insert_if_journal_claim_fails():
+    adapter = GoogleCalendarAdapter()
+    adapter.service = Mock()
+    adapter.service.calendarList.return_value.list.return_value.execute.return_value = {'items': []}
+    with pytest.raises(OSError):
+        adapter.create_replacement_calendar('Study', 'run', allow_create=True, before_create=Mock(side_effect=OSError))
+    adapter.service.calendars.return_value.insert.return_value.execute.assert_not_called()
+
+
+@pytest.mark.parametrize('status', [200, 307, 400, 401, 403, 408, 409, 429, 503, None])
+def test_marked_calendar_issues_one_authorized_http_post_even_on_uncertain_response(monkeypatch, status):
+    import json
+    import google_auth_httplib2
+    import requests
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    from adapters.google_calendar_adapter import CalendarReadRequest
+
+    listing = Mock(spec=['request', 'close'])
+    listing.request.return_value = (Response({'status': '200'}), b'{"items":[]}')
+    authorized_http = google_auth_httplib2.AuthorizedHttp(Credentials(token='synthetic'), http=listing)
+    adapter = GoogleCalendarAdapter()
+    adapter.service = build('calendar', 'v3', http=authorized_http, requestBuilder=CalendarReadRequest,
+                            static_discovery=True, cache_discovery=False)
+    sent = []
+    def send(http_adapter, req, **kwargs):
+        body = json.loads(req.body)
+        sent.append(req)
+        assert http_adapter.max_retries.total == 0 and kwargs['timeout'] == adapter.http_timeout_seconds
+        assert req.method == 'POST' and req.headers['Authorization'] == 'Bearer synthetic'
+        if status is None:
+            raise requests.ConnectionError('connection closed before response')
+        response = requests.Response()
+        response.status_code = status
+        response.request = req
+        response.url = req.url
+        if status == 307:
+            response.headers['Location'] = 'https://example.invalid/redirection'
+        response._content = json.dumps({'id': 'new', 'description': body['description']}).encode()
+        return response
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, 'send', send)
+    if status == 200:
+        assert adapter.create_replacement_calendar('Study', 'run', allow_create=True) == 'new'
+    else:
+        with pytest.raises(requests.ConnectionError if status is None else HttpError) as raised:
+            adapter.create_replacement_calendar('Study', 'run', allow_create=True)
+        assert isinstance(raised.value, CalendarCreationRejected) == (status in {400, 401, 403, 429})
+        if status is not None:
+            assert raised.value.resp.status == status
+        with pytest.raises(RuntimeError, match='unknown'):
+            adapter.create_replacement_calendar('Study', 'run', allow_create=False)
+    assert len(sent) == 1

@@ -1,10 +1,12 @@
 """Real local transactions, without a payment provider or settlement transport."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import stat
 import sqlite3
+from threading import Barrier
 
 import pytest
 
@@ -37,6 +39,35 @@ def test_ensure_does_not_start_trial_or_expire_legacy_account(store):
     assert not status["trial_started"] and not status["access_allowed"]
     assert status["access_expires_at"] is None
     assert store.status("legacy", NOW + timedelta(days=200))["trial_started_at"] is None
+
+
+def test_status_reads_committed_entitlement_without_waiting_for_reserved_writer(store):
+    original = store.start_trial("known", NOW)
+    expired = (NOW - timedelta(seconds=1)).isoformat()
+    with ThreadPoolExecutor(1) as readers, closing(sqlite3.connect(store.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE access_users SET trial_ends_at = ? WHERE user_id = ?", (expired, "known"))
+        assert readers.submit(store.status, "known", NOW).result(timeout=3) == original
+        writer.commit()
+    assert store.status("known", NOW)["access_expires_at"] == expired
+    assert not store.status("known", NOW)["access_allowed"]
+
+
+def test_concurrent_first_status_provisions_one_account(store, monkeypatch):
+    waiting = Barrier(3, timeout=3)
+    ensure = store.ensure_user
+
+    def create_after_all_read(user, now):
+        waiting.wait()
+        return ensure(user, now)
+
+    monkeypatch.setattr(store, 'ensure_user', create_after_all_read)
+    with ThreadPoolExecutor(3) as readers:
+        timestamps = [NOW + timedelta(seconds=index) for index in range(3)]
+        results = list(readers.map(lambda now: store.status("new", now), timestamps))
+    assert all(result == results[0] for result in results)
+    assert results[0]['created_at'] in {when.isoformat() for when in timestamps}
+    assert store.status("new", NOW) == results[0]
 
 
 def test_trial_exact_21_days_utc_boundary_and_never_reset(store):

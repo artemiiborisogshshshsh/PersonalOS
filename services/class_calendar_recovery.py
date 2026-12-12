@@ -119,7 +119,7 @@ def _eligible_ids(app, plan, selected, now):
     return {uid for uid in current if now < decode(saved_row(plan, uid)['data']).dtstart < horizon}
 
 
-def inspect_recovery(app, operation, events, selected, signature, now):
+def inspect_recovery(app, operation, events, selected, signature, now, *, read_calendars=()):
     """Return a read-only proposal payload when a confirmed class-only calendar is 404."""
     if operation is None or not operation.published_plan:
         return None
@@ -138,7 +138,8 @@ def inspect_recovery(app, operation, events, selected, signature, now):
                 'operation_snapshot': record['operation_before']}
 
     old_id = operation.published_plan.get('calendar_id')
-    if not old_id:
+    # A completed events.list for availability already verified access in this request.
+    if not old_id or old_id in read_calendars:
         return None
     checker = getattr(app.adapter, 'calendar_is_accessible', None)
     if not callable(checker):

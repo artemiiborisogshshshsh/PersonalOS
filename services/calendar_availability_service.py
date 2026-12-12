@@ -17,6 +17,17 @@ DEFAULT_EXCLUDED_CALENDARS = {
 }
 
 
+def calendars_with_binding(adapter, calendars, calendar_id):
+    """A previously published calendar can still be readable after it leaves CalendarList."""
+    if calendar_id and all(item.get('id') != calendar_id for item in calendars):
+        probe = getattr(adapter, 'calendar_is_accessible', None)
+        accessible = probe(calendar_id) if callable(probe) else None
+        if accessible is True:
+            return [*calendars, {'id': calendar_id}], True
+        return calendars, accessible
+    return calendars, True if calendar_id else None
+
+
 @dataclass(frozen=True)
 class CalendarBusyEvent:
     calendar_id: str | None
@@ -45,17 +56,25 @@ class CalendarAvailabilityService:
             name.casefold() for name in excluded_calendar_names
         }
 
-    def load(self, start: datetime, end: datetime, *,
+    def load(self, start: datetime, end: datetime, *, calendars=None, first_pages=None,
              local_commitments: Iterable[FixedCommitment] = ()) -> List[CalendarBusyEvent]:
         result: List[CalendarBusyEvent] = []
-        for calendar in self.calendar_adapter.list_visible_calendars():
-            calendar_id = calendar.get('id')
+        if calendars is None:
+            calendars = self.calendar_adapter.list_visible_calendars()
+        calendars = [calendar for calendar in calendars if calendar.get('id')]
+        grouped = None
+        if calendars and callable(getattr(type(self.calendar_adapter), 'list_availability_events', None)):
+            options = {'first_pages': first_pages} if first_pages is not None else {}
+            grouped = self.calendar_adapter.list_availability_events(
+                [calendar['id'] for calendar in calendars], start, end, **options)
+        for calendar in calendars:
+            calendar_id = calendar['id']
             calendar_name = calendar.get('summary', '')
-            if not calendar_id:
-                continue
             excluded_source_calendar = calendar_name.casefold() in self.excluded_calendar_names
             is_personal = calendar_name.casefold() == self.personal_calendar_name
-            for event in self.calendar_adapter.list_events_in_calendar(calendar_id, start, end):
+            events = (grouped[calendar_id] if grouped is not None
+                      else self.calendar_adapter.list_events_in_calendar(calendar_id, start, end))
+            for event in events:
                 if event.get('status') == 'cancelled':
                     continue
                 interval = self._interval(event)

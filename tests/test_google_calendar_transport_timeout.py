@@ -3,7 +3,7 @@ from unittest.mock import Mock
 import pytest
 
 from adapters import google_calendar_adapter as adapter_module
-from adapters.google_calendar_adapter import GoogleCalendarAdapter, CalendarReadRequest
+from adapters.google_calendar_adapter import CalendarHttp, CalendarReadRequest, GoogleCalendarAdapter
 
 
 @pytest.mark.parametrize('timeout', [0, -1, float('inf'), float('nan'), True])
@@ -22,9 +22,6 @@ def test_service_factory_builds_authorized_transport_with_explicit_timeout(
         adapter_module.Credentials, 'from_authorized_user_file',
         Mock(return_value=creds),
     )
-    transport = Mock()
-    http_factory = Mock(return_value=transport)
-    monkeypatch.setattr(adapter_module.httplib2, 'Http', http_factory)
     authorized_http = Mock()
     auth_factory = Mock(return_value=authorized_http)
     monkeypatch.setattr(adapter_module.google_auth_httplib2, 'AuthorizedHttp', auth_factory)
@@ -35,7 +32,9 @@ def test_service_factory_builds_authorized_transport_with_explicit_timeout(
     adapter = GoogleCalendarAdapter({'token_path': str(token_path), **config})
     assert adapter._get_calendar_service() is service
 
-    http_factory.assert_called_once_with(timeout=expected_timeout)
+    transport = auth_factory.call_args.kwargs['http']
+    assert type(transport) is CalendarHttp
+    assert transport.timeout == expected_timeout
     auth_factory.assert_called_once_with(creds, http=transport)
     build.assert_called_once_with(
         'calendar', 'v3', http=authorized_http,

@@ -112,9 +112,13 @@ def test_pending_target_and_source_decisions_survive_horizon_rollover(tmp_path):
     restarted.now = lambda: NOW + timedelta(days=7)
     writes = list(calendar.writes)
     response = restarted.handle_text('101', '/weekly_preview')
-    assert not response['buttons'] and 'оператор' in response['text']
+    assert response['buttons'][0][0]['text'] == 'Сверить частичную запись', response
     assert operation(restarted).pending_plan_update == pending.pending_plan_update
     assert operation(restarted).published_plan == pending.published_plan
+    assert 'Частичная запись сверена' in restarted.handle_callback('101', confirmation(response))['text']
+    reconciled = operation(restarted).published_plan
+    assert reconciled['source_resolutions'] == ['historical-reviewed-source']
+    assert next(iter(reconciled['recovery_history'].values()))['journal'] == pending.pending_plan_update
     assert calendar.writes == writes
 
 

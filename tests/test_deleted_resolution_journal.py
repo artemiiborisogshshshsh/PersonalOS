@@ -5,6 +5,7 @@ import pytest
 from services.published_plan_updates import digest
 from tests.test_closed_beta_runtime import confirmation
 from tests.test_published_plan_deletions import setup
+from tests.test_published_plan_updates import ProcessCrash
 
 
 def published(app):
@@ -274,6 +275,48 @@ def test_archived_deletion_etag_drift_does_not_change_the_pending_plan(tmp_path,
     assert not preview['buttons'] and app.pending is None
     assert published(app).pending_plan_update == payload
     assert published(app).projection_pending
+    assert calendar.writes == writes
+
+
+@pytest.mark.parametrize('change_before_confirmation', [None, 'etag', 'id', 'status'])
+def test_stale_partial_plan_with_archived_deletion(tmp_path, monkeypatch, change_before_confirmation):
+    app, calendar, content, uid, observation = archived_by_id_deletion(tmp_path, monkeypatch, batched=True)
+    content['ics'] = content['ics'].replace(b'20260925T030000Z', b'20260925T040000Z').replace(
+        b'20260925T043000Z', b'20260925T053000Z')
+    token = confirmation(app.handle_text('101', '/update_schedule'))
+    save = app.operations.save
+
+    def crash_after_journal(operation):
+        save(operation)
+        if operation.projection_pending and operation.pending_plan_update:
+            raise ProcessCrash()
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(app.operations, 'save', crash_after_journal)
+        with pytest.raises(ProcessCrash):
+            app.handle_callback('101', token)
+    original = published(app)
+    assert original.projection_pending and original.pending_plan_update['attempted'] == []
+    content['ics'] = content['ics'].replace(b'20260925T040000Z', b'20260925T050000Z').replace(
+        b'20260925T053000Z', b'20260925T063000Z')
+    observation['by_id']['etag'] = 'deleted-v2'
+    writes = list(calendar.writes)
+
+    preview = app.handle_text('101', '/update_schedule')
+    assert app.pending and app.pending[2] == 'partial-checkpoint', preview
+    assert published(app) == original and calendar.writes == writes
+    if change_before_confirmation:
+        observation['by_id'][change_before_confirmation] = {
+            'etag': 'deleted-v3', 'id': 'another-id', 'status': 'confirmed',
+        }[change_before_confirmation]
+    result = app.handle_callback('101', confirmation(preview))
+    saved = published(app)
+    if change_before_confirmation:
+        assert saved == original, result
+    else:
+        assert not saved.pending_plan_update and not saved.projection_pending, result
+        assert saved.published_plan['manual_resolutions'][uid]['observed'] == observation
+        assert uid not in saved.published_plan['rows']
     assert calendar.writes == writes
 
 

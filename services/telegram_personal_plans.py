@@ -111,6 +111,23 @@ def parse_personal_plan(text, now, zone):
     return PersonalPlan(title, start, end)
 
 
+def _preparation_correction(text, now, zone, start, minutes):
+    text = ' '.join(text.split())
+    text = re.sub(r'^подготовка\s+', '', text, flags=re.I)
+    duration = DURATION.fullmatch(' ' + text) or DURATION.fullmatch(' на ' + text)
+    if duration:
+        return start, _duration_minutes(duration)
+    text = re.sub(r'^на\s+', '', text, flags=re.I)
+    when = WHEN.match(text)
+    if when:
+        duration = DURATION.search(text, when.end())
+        tail_end = duration.start() if duration else len(text)
+        if not text[when.end():tail_end].strip(' ,.!?'):
+            plan = parse_personal_plan('Подготовка ' + text, now, zone)
+            return plan.start, _duration_minutes(duration) if duration else minutes
+    raise ValueError('Укажи новое время или длительность. Например: «Завтра в 19:30» или «45 минут».')
+
+
 class TelegramPersonalPlans:
     def __init__(self, app):
         self.app = app
@@ -123,6 +140,7 @@ class TelegramPersonalPlans:
         self.homework_choices = None
         self.homework_selected = None
         self.homework_pending = None
+        self.homework_correction = None
         self.transcript = None
 
     @property
@@ -175,6 +193,8 @@ class TelegramPersonalPlans:
 
     def propose(self, text, *, voice=False):
         self.pending = self.homework_pending = self.homework_choices = self.transcript = None
+        if self.homework_correction is not None:
+            return self._correct_homework_edit(text)
         if PREPARATION_ACTION.match(text):
             if voice:
                 text = VOICE_DOT_TIME.sub(lambda match: match[0][:-1] + ':', text)
@@ -276,13 +296,33 @@ class TelegramPersonalPlans:
             return self._prepare_homework_edit(lesson, revision, text)
         return self._homework_time(lesson, revision, text)
 
-    def _prepare_homework_edit(self, lesson, revision, text):
+    def _correct_homework_edit(self, text=None):
+        token, lesson_id, revision, start, expiry, zone, edit = self.homework_correction
+        try:
+            lesson = self.app.learning.store.get_lesson(lesson_id)
+        except KeyError:
+            lesson = None
+        if (self.app.now() >= expiry or self.app.profile.load().profile.timezone != zone
+                or not self._eligible(lesson) or lesson['revision'] != revision):
+            self.clear()
+            return with_menu_button(self.app.reply('Подготовка изменилась или черновик устарел. Начни заново.'))
+        if text is None:
+            lesson_start = datetime.fromisoformat(lesson['start']).astimezone(ZoneInfo(zone))
+            return with_menu_button(self.app.reply(
+                f'Исправь подготовку к ДЗ по предмету «{lesson["course"]}». Занятие {lesson_start:%d.%m %H:%M}.\n'
+                'Укажи новое время, длительность или оба параметра. Например: «Завтра в 19:30» или «45 минут».',
+                [[{'text': 'Отмена', 'callback_data': 'personal:hw_cancel:' + token}]]))
+        return self._prepare_homework_edit(lesson, revision, text, correction=(start, edit))
+
+    def _prepare_homework_edit(self, lesson, revision, text, *, correction=None):
         from services.learning_lifecycle import REMAINDER_PREFIX
 
         if not self._eligible(lesson) or lesson['revision'] != revision:
             return with_menu_button(self.app.reply('ДЗ изменилось. Выбери его заново.'))
         operations = list(self.app.operations.load_all().values())
         if len(operations) != 1 or not operations[0].published_plan:
+            if correction is not None:
+                self.clear()
             return with_menu_button(self.app.reply('Сначала опубликуй учебный план.'))
         operation = operations[0]
         now = self.app.now()
@@ -293,14 +333,26 @@ class TelegramPersonalPlans:
                 or not blocks[0].id.startswith('learning-prep:')
                 or blocks[0].id not in operation.published_plan['rows']
                 or blocks[0].id in operation.published_plan.get('manual_resolutions', {})):
+            if correction is not None:
+                self.clear()
             return with_menu_button(self.app.reply(
                 'Можно изменить только один будущий блок подготовки без ручных правок и остатка.'))
         block = blocks[0]
         profile = self.app.profile.load().profile
         zone = ZoneInfo(profile.timezone)
-        action = PREPARATION_ACTION.match(text)
-        duration = DURATION.search(text)
-        if action['move']:
+        action = PREPARATION_ACTION.match(text) if correction is None else None
+        duration = DURATION.search(text) if correction is None else None
+        if correction is not None:
+            prior_start, prior_edit = correction
+            block_id, old_start, old_end, _, prior_minutes = prior_edit
+            if (block.id, block.start, block.end) != (block_id, old_start, old_end):
+                self.clear()
+                return with_menu_button(self.app.reply('Подготовка изменилась. Создай новый предпросмотр.'))
+            try:
+                start, minutes = _preparation_correction(text, now, zone, prior_start, prior_minutes)
+            except ValueError as error:
+                return with_menu_button(self.app.reply(str(error)))
+        elif action['move']:
             moments = list(WHEN.finditer(text))
             if len(moments) != 1:
                 return with_menu_button(self.app.reply(
@@ -320,25 +372,28 @@ class TelegramPersonalPlans:
             start = block.start.astimezone(zone)
             minutes = _duration_minutes(duration)
         maximum = min(profile.max_single_block_minutes, profile.max_continuous_deep_work_minutes, 720)
-        if not 1 <= minutes <= maximum or start.minute % 5:
+        if not 1 <= minutes <= maximum or (start != block.start and start.minute % 5):
             return with_menu_button(self.app.reply(
                 f'Выбери время с шагом 5 минут и длительность от 1 до {maximum} минут.'))
         if start == block.start and minutes == block.minutes:
             return with_menu_button(self.app.reply('У подготовки уже такое время и длительность.'))
         self.awaiting = False
         self.voice_until = None
+        self.homework_correction = None
         token = uuid4().hex
         edit = (block.id, block.start, block.end, revision, minutes)
         self.homework_pending = (token, lesson['id'], revision, start, now + timedelta(minutes=10), zone.key, edit)
         finish = (start.astimezone(timezone.utc) + timedelta(minutes=minutes)).astimezone(zone)
         end = finish.strftime('%H:%M' if start.date() == finish.date() else '%d.%m %H:%M')
+        lesson_start = datetime.fromisoformat(lesson['start']).astimezone(zone)
         return with_menu_button(self.app.reply(
             f'Подготовка к ДЗ: {lesson["course"]}\n'
+            f'Занятие {lesson_start:%d.%m %H:%M} ({zone.key})\n'
             f'Было: {block.start.astimezone(zone):%d.%m %H:%M} · {block.minutes} мин.\n'
             f'Станет: {start:%d.%m %H:%M}–{end} · {minutes} мин.\n'
             'Записать изменение в Google Calendar?', [
                 [{'text': 'Записать изменение', 'callback_data': 'personal:hw_save:' + token}],
-                [{'text': 'Исправить', 'callback_data': 'personal:new'},
+                [{'text': 'Исправить', 'callback_data': 'personal:hw_edit:' + token},
                  {'text': 'Отмена', 'callback_data': 'personal:hw_cancel:' + token}],
             ]))
 
@@ -377,12 +432,12 @@ class TelegramPersonalPlans:
             plan = parse_personal_plan(schedule_text, now, zone)
             if plan.start.minute % 5:
                 raise ValueError('Для подготовки выбери минуты, кратные 5, например 18:30.')
-            rounded = (minutes + 4) // 5 * 5
-            if DURATION.search(text) and plan.end - plan.start != timedelta(minutes=rounded):
+            duration = DURATION.search(text)
+            if duration and _duration_minutes(duration) != minutes:
                 return with_menu_button(self.app.reply(
                     f'Для этого ДЗ сохранено {minutes} мин. Укажи только время начала или измени оценку времени.',
                     self.app.learning._homework_controls(lesson)))
-            finish = plan.start + timedelta(minutes=rounded)
+            finish = (plan.start.astimezone(timezone.utc) + timedelta(minutes=minutes)).astimezone(zone)
         except ValueError as error:
             return with_menu_button(self.app.reply(str(error) + ' Например: «Завтра в 18:30».'))
         self.awaiting = False
@@ -415,11 +470,19 @@ class TelegramPersonalPlans:
                     selected = lessons[index]
                     return self._chosen_homework(self.app.learning.store.get_lesson(selected['id']),
                                                  selected['revision'], text, edit)
+        if self.homework_correction and data == 'personal:hw_cancel:' + self.homework_correction[0]:
+            self.clear()
+            return with_menu_button(self.app.reply('Изменение подготовки отменено.'))
         if self.homework_pending:
             token, lesson_id, revision, start, expiry, zone, edit = self.homework_pending
             if data == 'personal:hw_cancel:' + token:
                 self.clear()
                 return with_menu_button(self.app.reply('Запись подготовки отменена.'))
+            if data == 'personal:hw_edit:' + token and edit and self.app.now() < expiry:
+                self.homework_correction, self.homework_pending = self.homework_pending, None
+                self.awaiting = True
+                self.voice_until = None
+                return self._correct_homework_edit()
             if data == 'personal:hw_save:' + token and self.app.now() < min(expiry, start):
                 lesson = self.app.learning.store.get_lesson(lesson_id)
                 if (self._eligible(lesson) and lesson['revision'] == revision

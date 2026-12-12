@@ -338,15 +338,18 @@ def test_invited_export_is_delivered_full_and_sanitized_through_durable_transpor
             pass
         def json(self):
             return {'ok': True, 'result': {'message_id': len(payloads)}}
-    def post(url, **kwargs):
+    sessions = []
+    def post(session, url, **kwargs):
+        sessions.append(session)
         payloads.append(kwargs['json'])
         return Response()
-    monkeypatch.setattr('services.telegram_schedule_bot.requests.post', post)
+    monkeypatch.setattr('services.telegram_schedule_bot.requests.Session.post', post)
     polling = DurablePolling(bot, workers=1, max_pending=2)
     assert polling.accept(envelope(2, text='/export_data'))
     polling.start()
     polling.close()
     assert len(payloads) > 1
+    assert len(set(sessions)) == 1
     assert all(row['chat_id'] == '101' and len(row['text']) <= 4096 for row in payloads)
     exported = ''.join(row['text'] for row in payloads)
     assert 'never-export-this' not in exported

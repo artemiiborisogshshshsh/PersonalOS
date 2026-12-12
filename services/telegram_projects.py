@@ -7,10 +7,11 @@ from zoneinfo import ZoneInfo
 from models import PersonalEventState, Project, ProjectStatus, Task, TaskPriority, TaskStatus
 from planning_engine import PlanningEngine
 from services.adaptive_preparation_service import AdaptivePreparationService
-from services.calendar_availability_service import CalendarAvailabilityService
+from services.calendar_availability_service import CalendarAvailabilityService, calendars_with_binding
 from services.per_user_weekly_preview import PerUserWeeklyPreview, PREVIEW_GRANULARITY_MINUTES
 from services.telegram_main_menu import with_menu_button
 from services.telegram_personal_plans import parse_personal_plan
+from services.tpu_preview_cache import shared_tpu_observation
 from services.tutoring_service import TutoringMode, TutoringSession
 from services.user_project_store import UserProjectStore
 from services.user_tutoring_store import UserTutoringStore
@@ -195,7 +196,19 @@ class TelegramProjects:
         return self._reply(f'«{task.title}» отмечена выполненной.')
 
     def _base_plan(self):
-        settings, now, classes, _, busy = self.app._inputs()
+        settings, now, classes, _, _ = self.app._source_only_inputs()
+        calendars = self.app._connection_calendars()
+        if calendars is None:
+            raise RuntimeError('Calendar availability could not be verified')
+        bound_ids = {operation.published_plan['calendar_id']
+                     for operation in self.app.operations.load_all().values()
+                     if operation.published_plan.get('calendar_id')}
+        for bound_id in bound_ids:
+            calendars, accessible = calendars_with_binding(self.app.adapter, calendars, bound_id)
+            if accessible is not True:
+                raise RuntimeError('Published Calendar availability could not be verified')
+        availability = CalendarAvailabilityService(self.app.adapter, excluded_calendar_names=())
+        busy = availability.load(now, settings.profile.planning_horizon_end(now), calendars=calendars)
         start = _grid(now, up=True)
         end = _grid(min(settings.profile.planning_horizon_end(now), now + timedelta(days=7)))
         planned = [event for event in classes
@@ -210,8 +223,7 @@ class TelegramProjects:
             *settings.sleep_commitments(start, end),
             *settings.routine_commitments(start, end, planned),
             # The preview loads tutoring and its preparation separately.
-            *CalendarAvailabilityService(self.app.adapter).hard_commitments(
-                item for item in busy if item.calendar_id is not None),
+            *availability.hard_commitments(busy),
         ]
         # Consolidate intersecting calendar/source reservations and round them
         # outwards to the scheduler's grid without moving any of the events.
@@ -236,7 +248,8 @@ class TelegramProjects:
 
     def _preview_text(self):
         try:
-            description = PerUserWeeklyPreview._render(self._preview())
+            with shared_tpu_observation():
+                description = PerUserWeeklyPreview._render(self._preview())
         except Exception:
             return ('Не удалось проверить общую занятость. Проверь подключение расписания и Google Calendar '
                     'и повтори /unified_plan.')

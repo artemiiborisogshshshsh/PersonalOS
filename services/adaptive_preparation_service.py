@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from copy import copy
 from datetime import datetime, timedelta
 from enum import Enum
@@ -22,6 +22,7 @@ from planning_engine import (
 )
 from services.weekly_plan_service import CommitmentType, FixedCommitment
 from services.planning_horizon import planning_calendar_horizon
+from services.preview_timing import record_stage
 from services.update_all_workflow import UpdateAllBlocked, _failure_diagnostic
 
 
@@ -51,6 +52,7 @@ def _longest_open_gap_minutes(start, end, occupied):
 
 
 PERSONAL_UNIVERSITY_CALENDAR = 'Personal University Schedule'
+_PREPARATION_GRID_MINUTES = 5
 
 
 def calendar_route_for(activity_type: str) -> tuple[CalendarRoute, str]:
@@ -120,9 +122,13 @@ class _PreparationBusyConstraint:
     intervals: tuple[tuple[datetime, datetime], ...]
 
     def evaluate(self, item, slot, schedule) -> float:
-        if item.flexible and any(slot.start < end and slot.end > start
-                                 for start, end in self.intervals):
-            return float('-inf')
+        if item.flexible:
+            # Compare the original endpoints individually. Same-zone and
+            # cross-zone datetime ordering differ at DST gaps and folds.
+            slot_start, slot_end = slot.start, slot.end
+            for start, end in self.intervals:
+                if slot_start < end and slot_end > start:
+                    return float('-inf')
         return 0.0
 
 
@@ -228,6 +234,58 @@ class DraftOperation:
     pending_plan_update: Dict[str, object] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class _PreparationPlacement:
+    slots: tuple[tuple[str, datetime, datetime], ...]
+    unscheduled_flexible: tuple[tuple[str, str], ...]
+
+
+class PreparationPlacementCache:
+    """Keep the most recent default-engine placement for one application."""
+
+    def __init__(self, *, previous=None):
+        self._entry = previous._entry if previous is not None else None
+        self._candidate = None
+
+    @staticmethod
+    def key(profile, items, requested_ids, horizon_start, horizon_end, *, explicit_sleep):
+        def datetime_key(value):
+            return (value.isoformat(), value.fold) if value is not None else None
+
+        step = timedelta(minutes=_PREPARATION_GRID_MINUTES)
+        inputs = [asdict(item) for item in items]
+        for item in inputs:
+            earliest = item['earliest_start']
+            if item['flexible'] and earliest is not None:
+                # The default engine tests this lower bound only against grid
+                # starts. Preserve the exact input for every timed preference.
+                index, remainder = divmod(earliest - horizon_start, step)
+                item['earliest_start'] = index + bool(remainder)
+            else:
+                item['earliest_start'] = datetime_key(earliest)
+            for name in ('preferred_start', 'preferred_end', 'latest_end'):
+                item[name] = datetime_key(item[name])
+        return (profile, explicit_sleep, frozenset(requested_ids), datetime_key(horizon_start),
+                datetime_key(horizon_end), inputs)
+
+    def get(self, key):
+        candidate, self._candidate = self._candidate, None
+        for entry in (self._entry, candidate):
+            if entry is not None and entry[0] == key:
+                if entry is candidate and entry is not self._entry:
+                    record_stage('speculative_placement_hit', 0)
+                self._entry = entry
+                return entry[1]
+        return None
+
+    def offer(self, candidate):
+        """Consider a tentative placement only through the normal exact key check."""
+        self._candidate = candidate._entry if candidate is not None else None
+
+    def remember(self, key, placement):
+        self._entry = key, placement
+
+
 class AdaptivePreparationService:
     """Creates preparation blocks only for personally attended sessions."""
 
@@ -252,6 +310,8 @@ class AdaptivePreparationService:
         flexible_items: Iterable[PlanningItem] = (),
         completed_source_event_ids: Iterable[str] = (),
         carryover_minutes_by_course: Optional[Dict[str, int]] = None,
+        *,
+        placement_cache: Optional[PreparationPlacementCache] = None,
     ) -> DraftOperation:
         now = now or datetime.now()
         events = list(personal_events)
@@ -263,6 +323,7 @@ class AdaptivePreparationService:
         return self._build_with_planning_engine(
             events, now, fixed_commitments, planning_engine, flexible_items,
             set(completed_source_event_ids), carryover_minutes_by_course or {},
+            placement_cache if planning_engine is None and not flexible_items else None,
         )
 
     def _normalise_datetimes(
@@ -323,6 +384,7 @@ class AdaptivePreparationService:
         flexible_items: List[PlanningItem],
         completed_source_event_ids: set[str],
         carryover_minutes_by_course: Dict[str, int],
+        placement_cache: Optional[PreparationPlacementCache] = None,
     ) -> DraftOperation:
         """Place independent preparation requirements into weekly windows."""
         # A preparation requirement needs attendance confirmation.  Reserving
@@ -388,7 +450,8 @@ class AdaptivePreparationService:
         )
         engine = copy(engine)
         engine.constraints = [copy(constraint) for constraint in engine.constraints]
-        if any(item.commitment_type == CommitmentType.SLEEP for item in fixed_commitments):
+        explicit_sleep = any(item.commitment_type == CommitmentType.SLEEP for item in fixed_commitments)
+        if explicit_sleep:
             # Explicit profile sleep intervals are authoritative; do not add
             # the engine's unrelated default bedtime on top of them.
             engine.constraints = [constraint for constraint in engine.constraints
@@ -405,7 +468,7 @@ class AdaptivePreparationService:
         # floored horizon can represent them exactly, unlike a 15-minute grid
         # anchored at the current second.
         grid_start = now.replace(
-            minute=now.minute - now.minute % 5, second=0, microsecond=0,
+            minute=now.minute - now.minute % _PREPARATION_GRID_MINUTES, second=0, microsecond=0,
         )
         horizon_end = max(windows[group.id][1] for group in groups)
         relevant_fixed = [
@@ -457,34 +520,24 @@ class AdaptivePreparationService:
                     'session_type': group.session_types[0],
                 },
             ))
-        schedule = engine.schedule_items(items, horizon_start, horizon_end, 5)
-        scheduled_ids = {slot.scheduled_item_id for slot in schedule.slots
-                         if slot.scheduled_item_id}
         requested_ids = set(request_ids)
-        if requested_ids - scheduled_ids:
-            packing_engine = copy(engine)
-            packing_engine.num_candidates = 1
-            packing_engine.strategy_weights = {'greedy': 1.0}
-            packing_engine.metrics = dict(engine.metrics)
-            packing_engine.constraints = [*engine.constraints, _PreparationPackingPreference(
-                frozenset(requested_ids), horizon_start,
-            )]
-            packed = packing_engine.schedule_items(items, horizon_start, horizon_end, 5)
-            packed_ids = {slot.scheduled_item_id for slot in packed.slots
-                          if slot.scheduled_item_id}
-            # Completion wins only when no previously placed item is lost.
-            # Keep the ordinary preference result on ties, including Saturday.
-            if (scheduled_ids <= packed_ids
-                    and len(packed_ids & requested_ids) > len(scheduled_ids & requested_ids)):
-                schedule = packed
-        slots_by_item: Dict[str, List] = {}
-        for slot in schedule.slots:
-            if slot.scheduled_item_id in request_ids:
-                slots_by_item.setdefault(slot.scheduled_item_id, []).append(slot)
+        # Sleep commitments outside the placement window still disable the default bedtime.
+        cache_key = (placement_cache.key(self.profile, items, requested_ids, horizon_start, horizon_end,
+                                         explicit_sleep=explicit_sleep)
+                     if placement_cache is not None else None)
+        placement = placement_cache.get(cache_key) if placement_cache is not None else None
+        if placement is None:
+            placement = self._place_items(engine, items, requested_ids, horizon_start, horizon_end)
+            if placement_cache is not None:
+                placement_cache.remember(cache_key, placement)
+        slots_by_item: Dict[str, List[Tuple[datetime, datetime]]] = {}
+        for item_id, start, end in placement.slots:
+            if item_id in request_ids:
+                slots_by_item.setdefault(item_id, []).append((start, end))
 
         occupied = sorted(
             [(item.start, item.end) for item in all_commitments]
-            + [(slot.start, slot.end) for slot in schedule.slots if slot.scheduled_item_id]
+            + [(start, end) for _, start, end in placement.slots]
         )
         for request_id, group in request_ids.items():
             slots = slots_by_item.get(request_id, [])
@@ -504,7 +557,8 @@ class AdaptivePreparationService:
                     f'{no_slot_reasons[group.events[0].id]}.'
                 )
                 continue
-            start, end = min(slot.start for slot in slots), max(slot.end for slot in slots)
+            start = min(start for start, _ in slots)
+            end = max(end for _, end in slots)
             if int((end - start).total_seconds() / 60) != group.minutes:
                 no_slot_reasons[group.events[0].id] = 'нет непрерывного слота нужной длительности'
                 explanations.append(
@@ -542,10 +596,10 @@ class AdaptivePreparationService:
             )
             blocks.append(block)
             explanations.append(block.reason)
-        for item in schedule.unscheduled_items:
-            if item.id not in requested_ids and item.flexible:
+        for item_id, title in placement.unscheduled_flexible:
+            if item_id not in requested_ids:
                 explanations.append(
-                    f'«{item.title}» перенесено: более приоритетная подготовка '
+                    f'«{title}» перенесено: более приоритетная подготовка '
                     'заняла единственный допустимый слот; сон и fixed commitments не менялись.'
                 )
         return DraftOperation(
@@ -554,6 +608,34 @@ class AdaptivePreparationService:
             no_slot_reasons=no_slot_reasons,
             completed_source_event_ids=sorted(completed_source_event_ids),
             carryover_minutes_by_course=dict(carryover_minutes_by_course),
+        )
+
+    @staticmethod
+    def _place_items(engine, items, requested_ids, horizon_start, horizon_end):
+        schedule = engine.schedule_items(items, horizon_start, horizon_end, _PREPARATION_GRID_MINUTES)
+        scheduled_ids = {slot.scheduled_item_id for slot in schedule.slots
+                         if slot.scheduled_item_id}
+        if requested_ids - scheduled_ids:
+            packing_engine = copy(engine)
+            packing_engine.num_candidates = 1
+            packing_engine.strategy_weights = {'greedy': 1.0}
+            packing_engine.metrics = dict(engine.metrics)
+            packing_engine.constraints = [*engine.constraints, _PreparationPackingPreference(
+                frozenset(requested_ids), horizon_start,
+            )]
+            packed = packing_engine.schedule_items(items, horizon_start, horizon_end, _PREPARATION_GRID_MINUTES)
+            packed_ids = {slot.scheduled_item_id for slot in packed.slots
+                          if slot.scheduled_item_id}
+            # Completion wins only when no previously placed item is lost.
+            # Keep the ordinary preference result on ties, including Saturday.
+            if (scheduled_ids <= packed_ids
+                    and len(packed_ids & requested_ids) > len(scheduled_ids & requested_ids)):
+                schedule = packed
+        return _PreparationPlacement(
+            slots=tuple((slot.scheduled_item_id, slot.start, slot.end)
+                        for slot in schedule.slots if slot.scheduled_item_id),
+            unscheduled_flexible=tuple((item.id, item.title) for item in schedule.unscheduled_items
+                                       if item.flexible),
         )
 
     @staticmethod

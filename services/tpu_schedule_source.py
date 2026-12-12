@@ -9,13 +9,17 @@ feed only in memory immediately before downloading it.
 
 from __future__ import annotations
 
-from copy import deepcopy
-from contextlib import contextmanager
+from collections import Counter, deque
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
+from copy import copy, deepcopy
 from datetime import date, datetime, time, timedelta, timezone
+from enum import Enum
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event, Lock
 from typing import Iterable
 from urllib.parse import parse_qs, urljoin, urlparse
 import re
@@ -23,19 +27,22 @@ from hashlib import sha256
 import json
 import logging
 import socket
+import ssl
 import time
 from zoneinfo import ZoneInfo
 
 import requests
 from icalendar import Calendar
 from urllib3.exceptions import ReadTimeoutError
+from urllib3.util import create_urllib3_context
 
-from services.preview_timing import preview_stage
+from services.preview_timing import preview_stage, record_stage
 from services.university_schedule_source import (
     UniversityScheduleFetchError,
     UniversityScheduleFetchResult,
+    _download_university_schedule,
     _get_with_timeout_retry,
-    fetch_university_schedule,
+    _parse_university_schedule,
     save_university_schedule,
 )
 
@@ -45,6 +52,63 @@ _GROUP_PAGE_PATTERN = re.compile(r'^/gruppa_\d+/\d+/\d+/view\.html$')
 _MARKDOWN_LINK_PATTERN = re.compile(r'^\[[^\]]*\]\((https?://[^)]+)\)$')
 _HTTP_URL_PATTERN = re.compile(r'https?://[^\s\"\'<>]+')
 logger = logging.getLogger(__name__)
+# Shared by previews, background checks and direct imports in this process.
+_MAX_PAIRS = 2
+_export_pairs = BoundedSemaphore(_MAX_PAIRS)
+_week_downloads = ThreadPoolExecutor(max_workers=2 * _MAX_PAIRS, thread_name_prefix='tpu-week')
+
+
+class _TpuMergeFailure(Enum):
+    DUPLICATE_IDENTITY = (
+        'duplicate_identity', 'TPU export contains duplicate event identities',
+    )
+    CONFLICTING_EVENT_VERSION = (
+        'conflicting_event_version', 'TPU exports contain conflicting versions of the same event',
+    )
+    DUPLICATE_SEMANTIC_EVENT = (
+        'duplicate_semantic_event', 'TPU export contains indistinguishable schedule events',
+    )
+    CONFLICTING_TIMEZONE = (
+        'conflicting_timezone', 'TPU exports contain conflicting time zones',
+    )
+    NORMALIZED_UID_COLLISION = (
+        'normalized_uid_collision', 'TPU export contains indistinguishable schedule events',
+    )
+
+    def as_error(self) -> UniversityScheduleFetchError:
+        # User-facing translation also depends on the exact exception type.
+        error = UniversityScheduleFetchError(self.value[1])
+        error._tpu_merge_failure = self
+        return error
+
+
+class _TpuConflictCategory(Enum):
+    TIMING = 'timing'
+    RECURRENCE = 'recurrence'
+    STATE = 'state'
+    TEXT = 'text'
+    OTHER = 'other'
+    MULTIPLE = 'multiple'
+    ORDER_OR_STRUCTURE = 'order_or_structure'
+
+
+_TPU_CONFLICT_PROPERTIES = {
+    'DTSTART': _TpuConflictCategory.TIMING,
+    'DTEND': _TpuConflictCategory.TIMING,
+    'DURATION': _TpuConflictCategory.TIMING,
+    'RECURRENCE-ID': _TpuConflictCategory.RECURRENCE,
+    'RRULE': _TpuConflictCategory.RECURRENCE,
+    'RDATE': _TpuConflictCategory.RECURRENCE,
+    'EXRULE': _TpuConflictCategory.RECURRENCE,
+    'EXDATE': _TpuConflictCategory.RECURRENCE,
+    'STATUS': _TpuConflictCategory.STATE,
+    'SEQUENCE': _TpuConflictCategory.STATE,
+    'SUMMARY': _TpuConflictCategory.TEXT,
+    'DESCRIPTION': _TpuConflictCategory.TEXT,
+    'LOCATION': _TpuConflictCategory.TEXT,
+    'BEGIN': _TpuConflictCategory.ORDER_OR_STRUCTURE,
+    'END': _TpuConflictCategory.ORDER_OR_STRUCTURE,
+}
 
 
 def _error_chain(error):
@@ -98,10 +162,18 @@ def _http_status(error):
 
 def _warn_fetch_failure(stage, export, started, error):
     status = _http_status(error)
+    merge_failure = getattr(error, '_tpu_merge_failure', None)
+    detail = ''
+    if stage == 'parse_merge' and isinstance(merge_failure, _TpuMergeFailure):
+        category = getattr(error, '_tpu_conflict_category', None)
+        if (merge_failure is _TpuMergeFailure.CONFLICTING_EVENT_VERSION
+                and isinstance(category, _TpuConflictCategory)):
+            detail = f' conflict_category={category.value}'
+        detail += f' merge_reason={merge_failure.value[0]}'
     logger.warning(
-        'TPU fetch failed stage=%s export=%s elapsed_ms=%d error=%s http_status=%s',
+        'TPU fetch failed stage=%s export=%s elapsed_ms=%d error=%s http_status=%s%s',
         stage, export, max(0, int((time.perf_counter() - started) * 1000)),
-        _safe_error_label(error), status if status is not None else 'none',
+        _safe_error_label(error), status if status is not None else 'none', detail,
     )
 
 
@@ -120,12 +192,96 @@ def _diagnostic_stage(stage, export):
         raise
 
 
+_tpu_contexts = deque()
+_tpu_origin = f'https://{TPU_HOST}/'
+_trust_file = Path(requests.adapters.DEFAULT_CA_BUNDLE_PATH)
+
+
+def _trust_version():
+    try:
+        info = _trust_file.stat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def prepare_tpu_https():
+    """Load Requests' own public trust bundle locally before polling."""
+    if _tpu_contexts:
+        return
+    try:
+        stamp = _trust_version()
+        if stamp is None:
+            return
+        contexts = []
+        for _ in range(2 * _MAX_PAIRS):
+            context = create_urllib3_context()
+            context.load_verify_locations(cafile=str(_trust_file))
+            if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+                return
+            contexts.append((context, stamp))
+        if stamp == _trust_version():
+            _tpu_contexts.extend(contexts)
+    except (OSError, ValueError):
+        logger.info('Using standard TPU HTTPS setup.')
+
+
+class _TpuHttpsAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, fallback, context, stamp):
+        self.fallback = fallback
+        self.context = context
+        self.stamp = stamp
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=self.context, **kwargs)
+
+    def send(self, request, **kwargs):
+        if not kwargs.get('verify', True):
+            raise requests.exceptions.SSLError('TPU requires certificate verification')
+        if (kwargs.get('verify', True) is not True or kwargs.get('cert') is not None or kwargs.get('proxies')
+                or not request.url.startswith(_tpu_origin) or self.stamp != _trust_version()):
+            return self.fallback.send(request, **kwargs)
+        return super().send(request, **kwargs)
+
+    def cert_verify(self, conn, url, verify, cert):
+        super().cert_verify(conn, url, verify, cert)
+        # Requests normally instructs urllib3 to parse this same bundle again.
+        if (conn.cert_reqs == 'CERT_REQUIRED' and conn.ca_certs == str(_trust_file)
+                and getattr(conn, 'conn_kw', {}).get('ssl_context') is self.context):
+            conn.ca_certs = None
+
+
+@contextmanager
+def _week_session():
+    # Borrow only a TLS context. Sessions, sockets and cookies remain per week.
+    try:
+        prepared = _tpu_contexts.pop()
+    except IndexError:
+        prepared = None
+    try:
+        with _TpuSession() as session:
+            if prepared is not None:
+                session.mount(_tpu_origin, _TpuHttpsAdapter(session.get_adapter(_tpu_origin), *prepared))
+            yield session
+    finally:
+        if prepared is not None:
+            _tpu_contexts.append(prepared)
+
+
 class _TpuSession(requests.Session):
     """Connect directly, including when the process has environment proxies."""
 
     def __init__(self):
         super().__init__()
         self.trust_env = False
+
+    def send(self, request, **kwargs):
+        # Requests calls send again for redirects. Count each attempt before
+        # transport, including failures and retries by the schedule reader.
+        if request.method in ('GET', 'POST'):
+            record_stage(f'tpu_http_{request.method.lower()}', 0)
+        return super().send(request, **kwargs)
 
 
 class _LinkCollector(HTMLParser):
@@ -219,6 +375,24 @@ def _parse_html(content: bytes) -> _LinkCollector:
     return parser
 
 
+class _ExportControlParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.control: tuple[str, str | None, str] | None = None
+
+    def handle_starttag(self, _tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.control is not None:
+            return
+        attributes = dict(attrs)
+        source = attributes.get('data-source') or ''
+        if '/app/modal/source.html' not in source:
+            return
+        source = unescape(source)
+        key = parse_qs(urlparse(source).query).get('kalendar', [''])[0]
+        if key:
+            self.control = source, attributes.get('data-action') or None, key
+
+
 def _same_tpu_ical_url(candidate: str, base_url: str) -> str | None:
     # JSON API responses commonly escape forward slashes and ampersands.
     decoded = unescape(candidate).replace(r'\/', '/').replace(r'\u0026', '&')
@@ -264,20 +438,21 @@ def _safe_export_response_message(content: bytes) -> str:
     return message[:500] or 'пустой ответ сервера'
 
 
-def _modal_urls(page: _LinkCollector, view_url: str) -> tuple[str, str | None, str]:
-    for attrs in page.attributes:
-        source = attrs.get('data-source', '')
-        if '/app/modal/source.html' not in source:
-            continue
-        action = attrs.get('data-action') or None
-        key = parse_qs(urlparse(unescape(source)).query).get('kalendar', [''])[0]
-        if not key:
-            continue
-        return (
-            urljoin(view_url, unescape(source)),
-            urljoin(view_url, unescape(action)) if action else None,
-            key,
-        )
+def _modal_urls(content: bytes, view_url: str) -> tuple[str, str | None, str]:
+    parser = _ExportControlParser()
+    html = content.decode('utf-8', errors='replace')
+    # The HTTP response has already been consumed so the following modal GET
+    # can reuse its connection. The timetable below the control needs no parsing.
+    chunk_size = 4096
+    for offset in range(0, len(html), chunk_size):
+        parser.feed(html[offset:offset + chunk_size])
+        if parser.control is not None:
+            source, action, key = parser.control
+            return (
+                urljoin(view_url, source),
+                urljoin(view_url, unescape(action)) if action else None,
+                key,
+            )
     raise UniversityScheduleFetchError(
         'TPU group page does not expose an iCal export control'
     )
@@ -313,24 +488,23 @@ def discover_tpu_ical_url(
             )
             page_response.raise_for_status()
         with _diagnostic_stage('group_parse', export_label):
-            page = _parse_html(page_response.content)
-            source_url, action_url, calendar_key = _modal_urls(page, view_url)
+            source_url, action_url, calendar_key = _modal_urls(page_response.content, view_url)
         with _diagnostic_stage('modal_get', export_label):
             source_response = _get_with_timeout_retry(
                 client, source_url, timeout_seconds=timeout_seconds, headers=headers,
             )
             source_response.raise_for_status()
-        with _diagnostic_stage('modal_parse', export_label):
-            candidate = next(_ical_candidates(_parse_html(source_response.content), source_url), None)
-            if candidate and not action_url:
-                return candidate
-            if not action_url:
+        if not action_url:
+            with _diagnostic_stage('modal_parse', export_label):
+                candidate = next(_ical_candidates(_parse_html(source_response.content), source_url), None)
+                if candidate:
+                    return candidate
                 raise UniversityScheduleFetchError(
                     'TPU did not return an iCal link after submitting its export form.'
                 )
         # This is the same save action as the public TPU export dialog.
-        # The session carries any ordinary anti-CSRF cookies set by the
-        # group page.  The generated key stays in memory only.
+        # Keep the modal GET on this session so cookies set by either
+        # discovery response are available to the POST.
         with _diagnostic_stage('form_post', export_label):
             action_response = client.post(
                 action_url,
@@ -364,7 +538,28 @@ def discover_tpu_ical_url(
         ) from error
 
 
-def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
+def _tpu_event_version(component) -> list[str]:
+    # Compare canonical content lines without folding them for transport.
+    comparable = copy(component)
+    for field in ('DTSTAMP', 'CREATED', 'LAST-MODIFIED'):
+        comparable.pop(field, None)
+    return comparable.content_lines()
+
+
+def _tpu_conflict_category(first_version: list[str], second_version: list[str]) -> _TpuConflictCategory:
+    differences = Counter(first_version)
+    differences.subtract(second_version)
+    categories = {
+        _TPU_CONFLICT_PROPERTIES.get(line.partition(':')[0].partition(';')[0],
+                                     _TpuConflictCategory.OTHER)
+        for line, count in differences.items() if count
+    }
+    if len(categories) > 1:
+        return _TpuConflictCategory.MULTIPLE
+    return next(iter(categories), _TpuConflictCategory.ORDER_OR_STRUCTURE)
+
+
+def _merge_tpu_calendars(calendars: Iterable[Calendar], *, own_components=False) -> Calendar:
     """Combine overlapping exports without dropping distinct recurrence instances.
 
     The same UID/recurrence ID with differing lesson data is ambiguous: preserve
@@ -378,8 +573,8 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
     timezones = {}
     for calendar in calendars:
         if merged is None:
-            merged = deepcopy(calendar)
-            merged.subcomponents = []
+            # Copy the calendar headers now; copy chosen subcomponents below.
+            merged = deepcopy(calendar, {id(calendar.subcomponents): []})
         semantic_seen_in_calendar = set()
         identities_seen_in_calendar = set()
         for component in calendar.subcomponents:
@@ -387,44 +582,41 @@ def _merge_tpu_calendars(calendars: Iterable[Calendar]) -> Calendar:
                 recurrence_id = component.decoded('RECURRENCE-ID', None)
                 identity = (str(component['UID']), recurrence_id)
                 if identity in identities_seen_in_calendar:
-                    raise UniversityScheduleFetchError(
-                        'TPU export contains duplicate event identities'
-                    )
+                    raise _TpuMergeFailure.DUPLICATE_IDENTITY.as_error()
                 identities_seen_in_calendar.add(identity)
-                comparable = deepcopy(component)
-                for field in ('DTSTAMP', 'CREATED', 'LAST-MODIFIED'):
-                    comparable.pop(field, None)
-                encoded = comparable.to_ical()
                 if identity in events:
-                    if events[identity] != encoded:
-                        raise UniversityScheduleFetchError(
-                            'TPU exports contain conflicting versions of the same event'
-                        )
+                    first_version = _tpu_event_version(events[identity])
+                    second_version = _tpu_event_version(component)
+                    if first_version != second_version:
+                        error = _TpuMergeFailure.CONFLICTING_EVENT_VERSION.as_error()
+                        try:
+                            error._tpu_conflict_category = _tpu_conflict_category(first_version, second_version)
+                        except Exception:
+                            # Diagnostics must preserve the original rejection.
+                            pass
+                        raise error
                     continue
                 semantic_key = _tpu_semantic_properties(
                     component, include_status_sequence=True,
                 )
                 if semantic_key in semantic_seen_in_calendar:
-                    raise UniversityScheduleFetchError(
-                        'TPU export contains indistinguishable schedule events'
-                    )
+                    raise _TpuMergeFailure.DUPLICATE_SEMANTIC_EVENT.as_error()
                 semantic_seen_in_calendar.add(semantic_key)
+                events[identity] = component
                 if semantic_key in semantic_events:
-                    events[identity] = encoded
                     continue
                 semantic_events.add(semantic_key)
-                events[identity] = encoded
             else:
                 encoded = component.to_ical()
                 if component.name == 'VTIMEZONE':
                     identity = str(component.get('TZID', ''))
                     if identity in timezones and timezones[identity] != encoded:
-                        raise UniversityScheduleFetchError('TPU exports contain conflicting time zones')
+                        raise _TpuMergeFailure.CONFLICTING_TIMEZONE.as_error()
                     timezones[identity] = encoded
                 if encoded in other_components:
                     continue
                 other_components.add(encoded)
-            merged.add_component(deepcopy(component))
+            merged.add_component(component if own_components else deepcopy(component))
     if merged is None:
         raise UniversityScheduleFetchError('TPU returned no calendar exports')
     return merged
@@ -473,19 +665,104 @@ def _normalize_tpu_event_uids(calendar: Calendar, identity_namespace: str) -> No
                               ensure_ascii=False, separators=(',', ':'))
         stable_uid = 'tpu-' + sha256(identity.encode('utf-8')).hexdigest() + '@personalos.invalid'
         if stable_uid in seen:
-            raise UniversityScheduleFetchError(
-                'TPU export contains indistinguishable schedule events'
-            )
+            raise _TpuMergeFailure.NORMALIZED_UID_COLLISION.as_error()
         seen.add(stable_uid)
         component['UID'] = stable_uid
 
 
-def _normalize_tpu_schedule_file(
-    path: Path, source_url: str, identity_namespace: str,
-) -> UniversityScheduleFetchResult:
-    calendar = Calendar.from_ical(path.read_bytes())
-    _normalize_tpu_event_uids(calendar, identity_namespace)
-    return save_university_schedule(calendar.to_ical(), path, source_url)
+def _download_tpu_calendar(ical_url, label, timeout_seconds, client, *, allow_empty=False):
+    with _diagnostic_stage('ics_fetch', label):
+        content = _download_university_schedule(ical_url, timeout_seconds, client)
+        calendar, _ = _parse_university_schedule(content, allow_empty=allow_empty)
+    return calendar
+
+
+def _fetch_export_week(page, label, timeout_seconds, session=None):
+    with (nullcontext(session) if session is not None else _week_session()) as client:
+        ical_url = discover_tpu_ical_url(page, timeout_seconds, client, 2, label)
+        return _download_tpu_calendar(ical_url, label, timeout_seconds, client, allow_empty=True)
+
+
+def _fetch_both_weeks(candidate, timeout_seconds, session):
+    if timeout_seconds <= 0:
+        raise ValueError('timeout_seconds must be positive')
+    pages = ((candidate, 'current'), (alternate_tpu_group_page_url(candidate), 'next'))
+    if session is not None:
+        # Caller-owned sessions may carry cookies and have no thread-safety contract.
+        return [_fetch_export_week(page, label, timeout_seconds, session) for page, label in pages]
+
+    # Three GETs (each can retry once) and one export POST per week.
+    budget = 7 * timeout_seconds
+    deadline = time.monotonic() + budget
+    capacity = _export_pairs
+    if not capacity.acquire(timeout=budget):
+        raise UniversityScheduleFetchError('TPU exports exceeded total wait limit')
+
+    abandoned = Event()
+    guard = Lock()
+    unfinished = {label for _, label in pages}
+
+    def finish(label):
+        with guard:
+            if label in unfinished:
+                unfinished.remove(label)
+                if not unfinished:
+                    capacity.release()
+
+    def download(page, label):
+        try:
+            if not abandoned.is_set() and time.monotonic() < deadline:
+                return _fetch_export_week(page, label, timeout_seconds)
+            raise UniversityScheduleFetchError('TPU exports exceeded total wait limit')
+        finally:
+            finish(label)
+
+    futures = []
+    try:
+        for page, label in pages:
+            try:
+                future = _week_downloads.submit(copy_context().run, download, page, label)
+            except RuntimeError as error:
+                raise UniversityScheduleFetchError('TPU week downloads unavailable') from error
+            futures.append(future)
+        remaining = max(0, deadline - time.monotonic())
+        done, pending = wait(futures, timeout=remaining, return_when=FIRST_EXCEPTION)
+        if pending:
+            for future in done:
+                future.result()  # Propagate a failed week without waiting for its sibling.
+            raise UniversityScheduleFetchError('TPU exports exceeded total wait limit')
+        return [future.result() for future in futures]
+    finally:
+        # Submitted wrappers free their pair only once both actually exit.
+        # A cancelled Future can otherwise leave work in an unbounded executor queue.
+        abandoned.set()
+        for _, label in pages[len(futures):]:
+            finish(label)
+
+
+def _fetch_tpu_two_week_content(view_url, candidate, timeout_seconds, session):
+    calendars = _fetch_both_weeks(candidate, timeout_seconds, session)
+    with _diagnostic_stage('parse_merge', 'current+next'):
+        # The calendars were parsed for this fetch and have no other consumers.
+        combined = _merge_tpu_calendars(calendars, own_components=True)
+        _normalize_tpu_event_uids(combined, tpu_group_identity_namespace(view_url))
+        return combined.to_ical()
+
+
+def fetch_tpu_group_preview_calendar(
+    view_url: str,
+    *,
+    now: datetime | None = None,
+    timeout_seconds: float = 20.0,
+) -> tuple[bytes, Calendar]:
+    """Fetch both current academic pages and validate the exact serialized export."""
+    view_url = validate_tpu_group_page_url(view_url)
+    candidate = current_tpu_group_page_url(view_url, now or datetime.now(timezone.utc))
+    content = _fetch_tpu_two_week_content(view_url, candidate, timeout_seconds, None)
+    with _diagnostic_stage('validation', 'current+next'):
+        calendar, event_count = _parse_university_schedule(content)
+    logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d', event_count)
+    return content, calendar
 
 
 def fetch_tpu_group_schedule(
@@ -509,51 +786,27 @@ def fetch_tpu_group_schedule(
     future classes.
     Manual page selection and explicit one-week/month variants keep their range.
     """
-    client = session or _TpuSession()
     normalized_view_url = validate_tpu_group_page_url(view_url)
     reference_time = now or datetime.now(timezone.utc)
     candidate = normalized_view_url
     if auto_period:
         candidate = current_tpu_group_page_url(normalized_view_url, reference_time, week_one_start)
     if auto_period and export_variant_id == 2:
-        # Stage every export before touching the published file. A failed second
-        # download must not publish only the first half of the requested range.
-        with TemporaryDirectory(prefix='tpu-schedule-') as staging:
-            calendars = []
-            for index, page in enumerate((candidate, alternate_tpu_group_page_url(candidate))):
-                export_label = 'current' if index == 0 else 'next'
-                ical_url = discover_tpu_ical_url(
-                    page, timeout_seconds, client, export_variant_id, export_label,
-                )
-                staged = Path(staging) / f'{index}.ics'
-                with _diagnostic_stage('ics_fetch', export_label):
-                    fetch_university_schedule(
-                        ical_url, staged, timeout_seconds, session=client,
-                        allow_empty=True,
-                    )
-                with _diagnostic_stage('parse_merge', export_label):
-                    calendars.append(Calendar.from_ical(staged.read_bytes()))
-            with _diagnostic_stage('parse_merge', 'current+next'):
-                combined = _merge_tpu_calendars(calendars)
-                _normalize_tpu_event_uids(
-                    combined, tpu_group_identity_namespace(normalized_view_url),
-                )
-                serialized = combined.to_ical()
-            with _diagnostic_stage('validation', 'current+next'):
-                result = save_university_schedule(serialized, output_path, candidate)
-            if session is None:
-                logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d',
-                            result.event_count)
-            return result
+        serialized = _fetch_tpu_two_week_content(normalized_view_url, candidate, timeout_seconds, session)
+        with _diagnostic_stage('validation', 'current+next'):
+            result = save_university_schedule(serialized, output_path, candidate)
+        if session is None:
+            logger.info('TPU schedule loaded current_ics=direct next_ics=direct events=%d',
+                        result.event_count)
+        return result
     export_label = 'current' if auto_period else 'selected'
-    ical_url = discover_tpu_ical_url(
-        candidate, timeout_seconds, client, export_variant_id, export_label,
-    )
-    with _diagnostic_stage('ics_fetch', export_label):
-        fetch_university_schedule(ical_url, output_path, timeout_seconds, session=client)
+    with (nullcontext(session) if session is not None else _TpuSession()) as client:
+        ical_url = discover_tpu_ical_url(
+            candidate, timeout_seconds, client, export_variant_id, export_label,
+        )
+        calendar = _download_tpu_calendar(ical_url, export_label, timeout_seconds, client)
     # TPU regenerates UIDs for identical exports. Normalize only this source
     # type; ordinary ICS imports retain their publisher's UIDs.
     with _diagnostic_stage('parse_merge', export_label):
-        return _normalize_tpu_schedule_file(
-            Path(output_path), candidate, tpu_group_identity_namespace(normalized_view_url),
-        )
+        _normalize_tpu_event_uids(calendar, tpu_group_identity_namespace(normalized_view_url))
+        return save_university_schedule(calendar.to_ical(), output_path, candidate)

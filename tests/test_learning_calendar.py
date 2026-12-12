@@ -8,6 +8,7 @@ import pytest
 
 from services.draft_operation_store import DraftOperationStore
 from services.published_plan_updates import PublishedPlanUpdates, PlanConflict, decode
+from services.tutoring_service import TutoringMode, TutoringSession
 from tests.test_closed_beta_runtime import confirmation, NOW
 from tests.test_published_plan_deletions import setup as base_setup
 from tests.test_published_plan_updates import ProcessCrash
@@ -224,12 +225,19 @@ def assert_no_prep_conflicts(app):
     PublishedPlanUpdates.check_preparation_conflicts(base['rows'], app.now(), deleted)
 
 
-def test_source_move_replans_own_homework_and_preserves_materials_and_ids(tmp_path):
+@pytest.mark.parametrize('minutes', [120, 47])
+def test_source_move_replans_own_homework_and_preserves_materials_and_ids(tmp_path, minutes):
+    from tests.test_telegram_personal_plans import button_for
+
     app, calendar, content, _ = setup(tmp_path)
     deadline = NOW.replace(day=26, hour=20)
-    lesson_id = prepare_homework(app, minutes=120, deadline=deadline)
+    lesson_id = prepare_homework(app, minutes=120 if minutes == 120 else 60, deadline=deadline)
+    if minutes == 47:
+        preview = app.handle_text('101', 'Измени длительность подготовки по ОС на 47 минут')
+        result = app.handle_callback('101', button_for(preview, 'hw_save'))
+        assert 'стоит в Google Calendar' in result['text'], result
     before = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')]
-    assert before
+    assert sum(block.minutes for block in before) == minutes
     # Move the next class into the existing homework preparation interval.
     moving_start = before[0].start + timedelta(minutes=30)
     moving_end = moving_start + timedelta(minutes=90)
@@ -242,8 +250,13 @@ def test_source_move_replans_own_homework_and_preserves_materials_and_ids(tmp_pa
     after = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')]
     assert {block.id for block in before} == {block.id for block in after}
     assert [(block.start, block.end) for block in before] != [(block.start, block.end) for block in after]
+    assert sum(block.minutes for block in after) == minutes
+    assert sum((datetime.fromisoformat(remote_for(app, calendar, block.id)['end']['dateTime'])
+                - datetime.fromisoformat(remote_for(app, calendar, block.id)['start']['dateTime'])).total_seconds()
+               for block in after) == minutes * 60
     assert_no_prep_conflicts(app)
-    assert app.learning.store.get_lesson(lesson_id)['materials'][0]['file_id'] == 'private-photo'
+    lesson = app.learning.store.get_lesson(lesson_id)
+    assert lesson['remaining_minutes'] == minutes and lesson['materials'][0]['file_id'] == 'private-photo'
 
 
 def test_material_sync_respects_accepted_manual_class_time_and_updates_its_notes(tmp_path):
@@ -335,7 +348,11 @@ def add_personal_meeting(calendar, start, end):
     }
 
 
-def test_learning_journal_retry_rechecks_new_personal_meeting_before_writes(tmp_path):
+@pytest.mark.parametrize(('source', 'message'), [
+    ('calendar', 'личным событием'),
+    ('tutoring', 'занятием по репетиторству'),
+], ids=['calendar', 'tutoring'])
+def test_learning_journal_retry_rechecks_new_busy_time_before_writes(tmp_path, source, message):
     app, calendar, _, _ = setup(tmp_path)
     lesson_id = prepare_homework(app)
     app.learning.store.set_homework_duration(lesson_id, 120)
@@ -351,25 +368,72 @@ def test_learning_journal_retry_rechecks_new_personal_meeting_before_writes(tmp_
     payload = operation(app).pending_plan_update
     target = next(decode(row['data']) for uid, row in payload['rows'].items()
                   if uid not in operation(app).published_plan['rows'] and row['kind'] == 'preparation')
-    add_personal_meeting(calendar, target.dtstart, target.dtend)
+    if source == 'calendar':
+        add_personal_meeting(calendar, target.dtstart, target.dtend)
+    else:
+        app.projects.tutoring.upsert(TutoringSession(
+            id='tutoring-conflict', student='Анна', start=target.dtstart,
+            duration_minutes=45, mode=TutoringMode.ONLINE,
+        ), confirmed=True)
     writes = list(calendar.writes)
-    with pytest.raises(PlanConflict, match='личным событием'):
+    with pytest.raises(PlanConflict, match=message):
         app.sync_learning()
     assert calendar.writes == writes
     assert operation(app).pending_plan_update == payload
 
 
-def test_previously_stable_homework_moves_around_new_personal_meeting(tmp_path):
+@pytest.mark.parametrize('minutes', [60, 47])
+def test_previously_stable_homework_moves_around_new_personal_meeting(tmp_path, minutes):
     app, calendar, _, _ = setup(tmp_path)
-    lesson_id = prepare_homework(app)
+    lesson_id = prepare_homework(app, minutes=minutes)
     first = next(block for block in operation(app).blocks if block.id.startswith('learning-prep:'))
     add_personal_meeting(calendar, first.start, first.end)
     app.learning.store.add_material(lesson_id, 'Тема: процессы', kind='note')
     app.sync_learning()
     after = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')]
     assert after and all(not (block.start < first.end and block.end > first.start) for block in after)
+    assert sum(block.minutes for block in after) == minutes
     assert calendar.remote[('Личное', 'meeting')]['etag'] == 'personal-v1'
     assert_no_prep_conflicts(app)
+
+
+def test_replacement_calendar_preserves_explicit_homework_minutes(tmp_path):
+    from tests.test_telegram_personal_plans import button_for
+
+    app, calendar, _, _ = setup(tmp_path)
+    lesson_id = prepare_homework(app, deadline=NOW.replace(day=26, hour=20))
+    resized = app.handle_text('101', 'Измени длительность подготовки по ОС на 47 минут')
+    assert 'стоит в Google Calendar' in app.handle_callback('101', button_for(resized, 'hw_save'))['text']
+    old = operation(app).published_plan['calendar_id']
+    del calendar.calendars[old]
+    old_events = deepcopy(calendar.remote)
+
+    def create(name, marker, *, allow_create, before_create):
+        assert allow_create and marker
+        before_create()
+        calendar.calendars['replacement'] = name
+        return 'replacement'
+
+    calendar.create_replacement_calendar = create
+
+    def action(card, title):
+        return next(button['callback_data'] for row in card['buttons'] for button in row if button['text'] == title)
+
+    missing = app.handle_text('101', '/update_schedule')
+    dates = app.handle_callback('101', action(missing, 'План по датам'))
+    summary = app.handle_callback('101', action(dates, 'К сводке'))
+    assert 'Новый календарь готов' in app.handle_callback('101', action(summary, 'Создать новый календарь'))['text']
+    preview = app.handle_text('101', '/update_schedule')
+    assert calendar.remote == old_events
+    assert 'обновлён и проверен' in app.handle_callback('101', confirmation(preview))['text']
+
+    lesson = app.learning.store.get_lesson(lesson_id)
+    block, = [block for block in operation(app).blocks if block.id.startswith('learning-prep:')
+              and block.source_event_id == lesson['source_personal_id']]
+    assert block.minutes == lesson['remaining_minutes'] == 47
+    remote = remote_for(app, calendar, block.id)
+    assert datetime.fromisoformat(remote['end']['dateTime']) - datetime.fromisoformat(remote['start']['dateTime']) == timedelta(minutes=47)
+    assert all(calendar.remote[key] == event for key, event in old_events.items())
 
 
 def test_explicit_future_source_cancellation_removes_only_owned_future_rows_once(tmp_path):

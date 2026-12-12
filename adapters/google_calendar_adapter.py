@@ -39,6 +39,10 @@ class CalendarCreationRejected(HttpError):
     """Google explicitly rejected the insert; the journal can allow another user attempt."""
 
 
+class CalendarUpdateRejected(HttpError):
+    """Google rejected one conditional PATCH that was sent without transport replay."""
+
+
 class CalendarReadRequest(HttpRequest):
     """Reconnect bounded read failures; never blindly repeat a write."""
 
@@ -580,13 +584,19 @@ class GoogleCalendarAdapter(CalendarAdapter):
         if isinstance(request, HttpRequest) and isinstance(request.http, google_auth_httplib2.AuthorizedHttp):
             # httplib2 can resend a POST on a stale connection, even with num_retries=0.
             # This calendar has no client-assigned ID; a lost response must go back to lookup.
-            with AuthorizedSession(request.http.credentials, max_refresh_attempts=0) as session:
-                response = session.post(request.uri, data=request.body, headers=request.headers,
-                                        timeout=self.http_timeout_seconds, allow_redirects=False)
-                if not 200 <= response.status_code < 300:
-                    raise HttpError(httplib2.Response({'status': str(response.status_code)}), response.content)
-                return response.json()
+            return self._send_calendar_write_once(request)
         return request.execute(num_retries=0)
+
+    def _send_calendar_write_once(self, request):
+        with AuthorizedSession(request.http.credentials, max_refresh_attempts=0) as session:
+            response = session.request(request.method, request.uri, data=request.body, headers=request.headers,
+                                       timeout=self.http_timeout_seconds, allow_redirects=False)
+            if not 200 <= response.status_code < 300:
+                rejected = (request.method == 'PATCH' and request.headers.get('If-Match')
+                            and response.status_code == 412)
+                error = CalendarUpdateRejected if rejected else HttpError
+                raise error(httplib2.Response({'status': str(response.status_code)}), response.content)
+            return response.json()
 
     def replacement_calendar(self, old_id: str, name: str, *, allow_create: bool, before_create=None) -> str:
         """Resolve a missing app calendar without a first-page/name ambiguity."""
@@ -945,7 +955,7 @@ class GoogleCalendarAdapter(CalendarAdapter):
         event_id: str,
         event_data: Any,
         *, strict: bool = False, expected_etag: Optional[str] = None,
-        restore_cancelled: bool = False,
+        restore_cancelled: bool = False, single_request: bool = False,
     ) -> Optional[str]:
         """Update a Google event by its Google event ID."""
         try:
@@ -990,7 +1000,12 @@ class GoogleCalendarAdapter(CalendarAdapter):
             )
             if expected_etag:
                 request.headers['If-Match'] = expected_etag
-            updated = request.execute()
+            if single_request:
+                if not (isinstance(request, HttpRequest) and isinstance(request.http, google_auth_httplib2.AuthorizedHttp)):
+                    return NotImplemented
+                updated = self._send_calendar_write_once(request)
+            else:
+                updated = request.execute()
             return updated.get('id')
         except HttpError as error:
             if strict:
@@ -1003,6 +1018,13 @@ class GoogleCalendarAdapter(CalendarAdapter):
                 raise
             self._log_failure('update', error)
             return None
+
+    def update_event_once(self, calendar_id, event_id, event_data, *, expected_etag):
+        """Return NotImplemented before writing if single-send PATCH is unavailable."""
+        if not expected_etag or getattr(self._update_event, '__func__', None) is not GoogleCalendarAdapter._update_event:
+            return NotImplemented
+        return self._update_event(calendar_id, event_id, event_data, strict=True,
+                                  expected_etag=expected_etag, single_request=True)
 
     def restore_cancelled_event(self, calendar_id, event_id, event_data, *, expected_etag):
         """Restore one journal-authorized tombstone with a conditional PATCH."""

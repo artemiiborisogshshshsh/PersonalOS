@@ -8,6 +8,7 @@ import pytest
 
 from services.draft_operation_store import DraftOperationStore
 from services.published_plan_updates import PublishedPlanUpdates, PlanConflict, decode
+from services.tutoring_service import TutoringMode, TutoringSession
 from tests.test_closed_beta_runtime import confirmation, NOW
 from tests.test_published_plan_deletions import setup as base_setup
 from tests.test_published_plan_updates import ProcessCrash
@@ -347,7 +348,11 @@ def add_personal_meeting(calendar, start, end):
     }
 
 
-def test_learning_journal_retry_rechecks_new_personal_meeting_before_writes(tmp_path):
+@pytest.mark.parametrize(('source', 'message'), [
+    ('calendar', 'личным событием'),
+    ('tutoring', 'занятием по репетиторству'),
+], ids=['calendar', 'tutoring'])
+def test_learning_journal_retry_rechecks_new_busy_time_before_writes(tmp_path, source, message):
     app, calendar, _, _ = setup(tmp_path)
     lesson_id = prepare_homework(app)
     app.learning.store.set_homework_duration(lesson_id, 120)
@@ -363,9 +368,15 @@ def test_learning_journal_retry_rechecks_new_personal_meeting_before_writes(tmp_
     payload = operation(app).pending_plan_update
     target = next(decode(row['data']) for uid, row in payload['rows'].items()
                   if uid not in operation(app).published_plan['rows'] and row['kind'] == 'preparation')
-    add_personal_meeting(calendar, target.dtstart, target.dtend)
+    if source == 'calendar':
+        add_personal_meeting(calendar, target.dtstart, target.dtend)
+    else:
+        app.projects.tutoring.upsert(TutoringSession(
+            id='tutoring-conflict', student='Анна', start=target.dtstart,
+            duration_minutes=45, mode=TutoringMode.ONLINE,
+        ), confirmed=True)
     writes = list(calendar.writes)
-    with pytest.raises(PlanConflict, match='личным событием'):
+    with pytest.raises(PlanConflict, match=message):
         app.sync_learning()
     assert calendar.writes == writes
     assert operation(app).pending_plan_update == payload

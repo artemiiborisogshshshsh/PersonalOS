@@ -88,6 +88,10 @@ class CalendarBusyConflict(PlanConflict):
     pass
 
 
+class TutoringBusyConflict(CalendarBusyConflict):
+    pass
+
+
 class PublishedPlanUpdates:
     def __init__(self, app):
         self.app = app
@@ -990,8 +994,13 @@ class PublishedPlanUpdates:
             if not old or old['data'] != row['data']:
                 if data.dtstart <= now or old and decode(old['data']).dtstart <= now and not verified_move:
                     raise PlanConflict('Время изменяемого события уже наступило. Нужен разбор оператором.')
-                if any((item.calendar_id, item.event_id) not in owned
-                       and item.start < data.dtend and item.end > data.dtstart for item in busy):
+                conflict = next((item for item in busy
+                                 if (item.calendar_id, item.event_id) not in owned
+                                 and item.start < data.dtend and item.end > data.dtstart), None)
+                if conflict is not None:
+                    if conflict.calendar_id is None:
+                        raise TutoringBusyConflict('Появилось пересечение с занятием по репетиторству. '
+                                                  'Запись остановлена; нужен новый preview.')
                     raise CalendarBusyConflict('В Calendar появился конфликт. Запись остановлена; нужен новый preview.')
         return remotes
 
@@ -1514,12 +1523,14 @@ class PublishedPlanUpdates:
                 try:
                     self.guard(operation, payload, now, busy, preview=True, preview_reads=preview_reads,
                                archived_etag_changes=archived_etag_changes)
-                except CalendarBusyConflict:
+                except CalendarBusyConflict as error:
                     if not base.get('replacement_needs_publication'):
                         raise
+                    reason = ('Время в плане пересекается с занятием по репетиторству.'
+                              if isinstance(error, TutoringBusyConflict)
+                              else 'Время в плане пересекается с событием в доступном календаре.')
                     return self._replacement_plan_card(operation, payload, now, timezone, events,
-                        'Время в плане пересекается с событием в доступном календаре. '
-                        'Проверь расписание по датам и устрани пересечение перед публикацией.')
+                        reason + ' Проверь расписание по датам и устрани пересечение перед публикацией.')
             if base.get('replacement_needs_publication') and not operation.pending_plan_update:
                 return self._replacement_plan_card(operation, payload, now, timezone, events)
             if (not archived_etag_changes and operation.pending_plan_update
@@ -1652,7 +1663,7 @@ class PublishedPlanUpdates:
                     # (including manual tombstones) and use the fresh version
                     # for this row's conditional write.
                     fresh_now = self.app.now()
-                    fresh_busy = CalendarAvailabilityService(self.app.adapter, excluded_calendar_names=()).load(
+                    fresh_busy = self.app.planning_busy(
                         fresh_now, settings.profile.planning_horizon_end(fresh_now))
                     remotes = self.guard(operation, payload, fresh_now, fresh_busy)
                     remote = remotes[uid]
@@ -2371,7 +2382,7 @@ class PublishedPlanUpdates:
                         feedback = entry
             if feedback:
                 owned = {(calendar, remote['id']) for remote in remotes.values() if remote}
-                busy = CalendarAvailabilityService(self.app.adapter, excluded_calendar_names=()).load(
+                busy = self.app.planning_busy(
                     now, settings.profile.planning_horizon_end(now))
                 try:
                     payload = self._remainder_journal(operation, feedback, settings, now, events, lessons, [
@@ -2442,7 +2453,7 @@ class PublishedPlanUpdates:
                 by_personal = {target_id: target}
                 lessons = [target]
             owned = {(calendar, remote['id']) for remote in remotes.values() if remote}
-            busy = CalendarAvailabilityService(self.app.adapter, excluded_calendar_names=()).load(
+            busy = self.app.planning_busy(
                 now, settings.profile.planning_horizon_end(now))
             external = [item for item in busy if (item.calendar_id, item.event_id) not in owned]
             stability_busy = [*external, *settings.sleep_commitments(now, settings.profile.planning_horizon_end(now)),
@@ -2730,7 +2741,7 @@ class PublishedPlanUpdates:
                 return results
             fresh_now = self.app.now()
             owned = {(calendar, remote['id']) for remote in results.values() if remote}
-            busy = CalendarAvailabilityService(self.app.adapter, excluded_calendar_names=()).load(
+            busy = self.app.planning_busy(
                 fresh_now, settings.profile.planning_horizon_end(fresh_now))
             for uid, row in payload['rows'].items():
                 if row['kind'] != 'preparation':
@@ -2739,10 +2750,15 @@ class PublishedPlanUpdates:
                 target = decode(row['data'])
                 changed_time = old is None or any(row['data'][field] != old['data'][field]
                                                   for field in ('dtstart', 'dtend'))
-                if changed_time and target.dtend > fresh_now and any(
-                        (item.calendar_id, item.event_id) not in owned
-                        and item.start < target.dtend and item.end > target.dtstart for item in busy):
-                    raise PlanConflict('В Calendar появился конфликт с личным событием. '
+                if not changed_time or target.dtend <= fresh_now:
+                    continue
+                conflict = next((item for item in busy
+                                 if (item.calendar_id, item.event_id) not in owned
+                                 and item.start < target.dtend and item.end > target.dtstart), None)
+                if conflict is not None:
+                    reason = ('В Calendar появился конфликт с личным событием.' if conflict.calendar_id is not None
+                              else 'Появилось пересечение с занятием по репетиторству.')
+                    raise PlanConflict(f'{reason} '
                                        'Запись остановлена; сохранённый журнал требует нового свободного окна.')
             require_current_homework_edit(results)
             return results

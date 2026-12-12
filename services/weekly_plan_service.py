@@ -202,7 +202,7 @@ class WeeklyPlanPipeline:
                 key=lambda value: (value.start, value.end),
             ):
                 item = candidate.schedule.items[slot.scheduled_item_id]
-                is_deep = (
+                is_deep = not item.metadata.get('is_fixed_commitment') and (
                     item.metadata.get('deep_work', False)
                     or item.metadata.get('cognitive_load', 'low') in ('medium', 'high')
                     or item.priority >= 3

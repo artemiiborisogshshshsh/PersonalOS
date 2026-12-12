@@ -44,6 +44,10 @@ class UserTutoringStore:
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             raise ValueError("Invalid tutoring session state") from None
 
+    def fixed_commitments(self):
+        """Return confirmed tutoring and travel reservations for other planners."""
+        return (block for session in self.load() for block in session.fixed_commitments())
+
     def upsert(self, session: TutoringSession, *, confirmed: bool = False) -> None:
         if confirmed is not True:
             raise PermissionError("Tutoring session must be confirmed")
